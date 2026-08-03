@@ -27,8 +27,13 @@ Settings are resolved in this order:
 
 1. built-in defaults;
 2. `~/.netsieve/settings.json` (or `%USERPROFILE%\\.netsieve\\settings.json`);
-3. process environment and an optional local `.env`;
-4. explicitly supplied command-line flags.
+3. an optional `.env` in the current working directory;
+4. process environment variables;
+5. explicitly supplied command-line flags.
+
+Each layer overrides the layers before it. This means `.env` values override
+both built-in and saved settings, while process environment variables and
+explicit flags remain authoritative for deployments and one-off runs.
 
 The default settings are:
 
@@ -112,12 +117,13 @@ Available slash commands include `/connect`, `/disconnect`, `/settings`,
 same safe shutdown without opening the confirmation modal.
 
 On wide terminals the header uses the full NetSieve ASCII logo; narrower
-terminals switch to the compact `NS` logo. Runtime information is placed at the
-right edge without reserving a fixed fraction of the screen. The main table and
-its columns consume the available terminal width and add client and request /
-response-size details when space permits. Adapter, listener, DNS-route, health,
-and interval details are shown above the live rows. Notifications are rendered
-immediately above the bottom-pinned command input.
+terminals switch to the compact `NS` logo. Runtime information begins directly
+after the logo in a left-aligned grid, with consistent gutters between paired
+status fields. The status report, runtime strip, settings form, suggestions,
+and query table reuse the same spacing system. The main table consumes the
+available terminal width and adds client and request / response-size details
+when space permits. Notifications are rendered immediately above the
+bottom-pinned command input.
 
 `/status` opens a scrollable report with runtime details, controller totals,
 traffic and latency summaries, query-type and outcome charts, top domains, and
