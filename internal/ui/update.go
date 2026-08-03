@@ -1,0 +1,483 @@
+package ui
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+	"unicode"
+
+	"netsieve/internal/config"
+	"netsieve/internal/dns"
+	"netsieve/internal/storage"
+
+	tea "github.com/charmbracelet/bubbletea"
+)
+
+func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
+	switch message := message.(type) {
+	case tea.WindowSizeMsg:
+		model.width, model.height = message.Width, message.Height
+		model.clampSelection()
+		return model, nil
+
+	case InterruptMsg:
+		if model.mode != modeConfirmExit {
+			model.returnMode = model.mode
+			model.mode = modeConfirmExit
+			model.err = nil
+		}
+		return model, nil
+
+	case TerminateMsg:
+		if model.busy || model.checking {
+			model.pendingTerminate = true
+			model.status = "Finishing the current operation before terminating safely…"
+			return model, nil
+		}
+		return model, model.startShutdown(true, "Terminating safely")
+
+	case queryMsg:
+		model.upsertQuery(dns.QueryEvent(message))
+		model.snapshot = model.controller.Snapshot()
+		return model, waitForQuery(model.controller.Events())
+
+	case queryStreamClosedMsg:
+		return model, nil
+
+	case controllerErrorMsg:
+		model.snapshot = model.controller.Snapshot()
+		model.err = message.err
+		model.status = "The proxy reported a lifecycle failure."
+		return model, waitForControllerError(model.controller.Errors())
+
+	case controllerErrorStreamClosedMsg:
+		return model, nil
+
+	case snapshotTickMsg:
+		model.snapshot = model.controller.Snapshot()
+		return model, snapshotTimer()
+
+	case latencyTickMsg:
+		if message.generation != model.latencyGeneration ||
+			model.snapshot.Settings.LatencyInterval <= 0 {
+			return model, nil
+		}
+		commands := []tea.Cmd{latencyTimer(
+			model.snapshot.Settings.LatencyInterval,
+			model.latencyGeneration,
+		)}
+		if !model.checking && !model.busy {
+			model.checking = true
+			model.busy = true
+			model.operation = "Refreshing latency"
+			commands = append(commands, runOperation(
+				model.controller, "refresh", false, model.latencyGeneration,
+				model.controller.RefreshLatency,
+			))
+		}
+		return model, tea.Batch(commands...)
+
+	case operationDoneMsg:
+		return model.handleOperationDone(message)
+
+	case tea.KeyMsg:
+		if message.Type == tea.KeyCtrlC || message.String() == "ctrl+c" {
+			if model.mode != modeConfirmExit {
+				model.returnMode = model.mode
+				model.mode = modeConfirmExit
+				model.err = nil
+			}
+			return model, nil
+		}
+		return model.handleKey(message)
+	}
+	return model, nil
+}
+
+func (model *Model) handleOperationDone(message operationDoneMsg) (tea.Model, tea.Cmd) {
+	model.busy = false
+	model.checking = false
+	model.operation = ""
+	model.snapshot = message.snapshot
+	if model.pendingTerminate && message.name != "shutdown" {
+		model.pendingTerminate = false
+		return model, model.startShutdown(true, "Terminating safely")
+	}
+	if message.err != nil {
+		model.err = message.err
+		model.status = fmt.Sprintf("%s failed. Resolve the error and retry.", title(message.name))
+		model.quitOnDone = false
+		return model, nil
+	}
+
+	model.err = nil
+	switch message.name {
+	case "connect":
+		model.status = "Connected. System DNS now routes through Netsieve."
+	case "disconnect":
+		model.status = "Disconnected. The original system DNS configuration was restored."
+	case "refresh":
+		model.status = "Endpoint latency refreshed."
+	case "settings":
+		model.mode = modeHome
+		model.status = "Settings applied and saved on this device."
+		model.latencyGeneration++
+		if model.snapshot.Settings.LatencyInterval > 0 {
+			return model, latencyTimer(model.snapshot.Settings.LatencyInterval, model.latencyGeneration)
+		}
+	case "shutdown":
+		model.status = "System DNS restored. Netsieve stopped safely."
+	}
+
+	if message.quit || model.quitOnDone {
+		model.quitOnDone = false
+		return model, tea.Quit
+	}
+	return model, nil
+}
+
+func (model *Model) handleKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if model.mode == modeHome && key.String() == "q" && model.busy {
+		model.pendingTerminate = true
+		model.status = "Finishing the current operation before quitting safely…"
+		return model, nil
+	}
+	if model.mode == modeHome && key.String() == "q" && model.checking {
+		return model, model.startShutdown(true, "Quitting safely")
+	}
+	if model.busy || model.checking {
+		return model, nil
+	}
+	switch model.mode {
+	case modeConfirmExit:
+		return model.handleConfirmKey(key)
+	case modeCommand:
+		return model.handleCommandKey(key)
+	case modeSettings:
+		return model.handleSettingsKey(key)
+	default:
+		return model.handleHomeKey(key)
+	}
+}
+
+func (model *Model) handleHomeKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch key.String() {
+	case "ctrl+c":
+		model.returnMode = modeHome
+		model.mode = modeConfirmExit
+	case "q":
+		return model, model.startShutdown(true, "Quitting safely")
+	case "/":
+		model.mode = modeCommand
+		model.command = newTextBuffer("/")
+		model.err = nil
+	case "up", "k":
+		model.scroll(-1)
+	case "down", "j":
+		model.scroll(1)
+	case "pgup":
+		model.scroll(-model.logViewportHeight())
+	case "pgdown":
+		model.scroll(model.logViewportHeight())
+	case "home", "g":
+		if len(model.logs) > 0 {
+			model.selected = 0
+			model.followTail = false
+		}
+	case "end", "G":
+		model.selectTail()
+	case "?":
+		model.helpOpen = !model.helpOpen
+	}
+	return model, nil
+}
+
+func (model *Model) handleConfirmKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch strings.ToLower(key.String()) {
+	case "y":
+		return model, model.startShutdown(true, "Restoring system DNS before exit")
+	case "n", "esc", "enter", "ctrl+c":
+		model.mode = model.returnMode
+		model.status = "Exit canceled."
+	}
+	return model, nil
+}
+
+func (model *Model) handleCommandKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch key.Type {
+	case tea.KeyEsc:
+		model.mode = modeHome
+		model.command = textBuffer{}
+		return model, nil
+	case tea.KeyEnter:
+		if suggestion, ok := model.commandSuggestion(); ok && strings.TrimSpace(model.command.String()) != suggestion.name {
+			model.command = newTextBuffer(suggestion.name)
+			return model, nil
+		}
+		command := model.command.String()
+		model.mode = modeHome
+		model.command = textBuffer{}
+		return model.executeCommand(command)
+	case tea.KeyBackspace:
+		model.command.backspace()
+		model.suggestion = 0
+	case tea.KeyDelete:
+		model.command.delete()
+	case tea.KeyLeft:
+		model.command.move(-1)
+	case tea.KeyRight:
+		model.command.move(1)
+	case tea.KeyHome:
+		model.command.cursor = 0
+	case tea.KeyEnd:
+		model.command.cursor = len(model.command.runes)
+	case tea.KeySpace:
+		model.command.insert(' ')
+	case tea.KeyRunes:
+		model.command.insert(key.Runes...)
+		model.suggestion = 0
+	case tea.KeyTab:
+		if suggestion, ok := model.commandSuggestion(); ok {
+			model.command = newTextBuffer(suggestion.name)
+		}
+	case tea.KeyUp:
+		model.moveSuggestion(-1)
+	case tea.KeyDown:
+		model.moveSuggestion(1)
+	}
+	return model, nil
+}
+
+func (model *Model) commandMatches() []commandOption {
+	prefix := strings.ToLower(strings.TrimSpace(model.command.String()))
+	if prefix == "" || !strings.HasPrefix(prefix, "/") {
+		return nil
+	}
+	matches := make([]commandOption, 0, len(commandOptions))
+	for _, option := range commandOptions {
+		if strings.HasPrefix(option.name, prefix) {
+			matches = append(matches, option)
+		}
+	}
+	return matches
+}
+
+func (model *Model) commandSuggestion() (commandOption, bool) {
+	matches := model.commandMatches()
+	if len(matches) == 0 {
+		return commandOption{}, false
+	}
+	index := model.suggestion
+	if index < 0 || index >= len(matches) {
+		index = 0
+	}
+	return matches[index], true
+}
+
+func (model *Model) moveSuggestion(delta int) {
+	matches := model.commandMatches()
+	if len(matches) < 2 {
+		model.suggestion = 0
+		return
+	}
+	model.suggestion = (model.suggestion + delta) % len(matches)
+	if model.suggestion < 0 {
+		model.suggestion += len(matches)
+	}
+}
+
+func (model *Model) executeCommand(raw string) (tea.Model, tea.Cmd) {
+	command := strings.ToLower(strings.TrimSpace(raw))
+	switch command {
+	case "/connect":
+		return model, model.startOperation("connect", model.controller.Connect)
+	case "/disconnect":
+		return model, model.startOperation("disconnect", model.controller.Disconnect)
+	case "/refresh":
+		model.checking = true
+		return model, model.startOperation("refresh", model.controller.RefreshLatency)
+	case "/settings":
+		model.settings = newSettingsForm(model.snapshot.Settings)
+		model.mode = modeSettings
+		model.status = "Edit settings; Ctrl+S applies and saves, Esc cancels."
+		return model, nil
+	case "/clear":
+		model.logs = nil
+		model.selected = -1
+		model.followTail = true
+		model.status = "Temporary query log cleared."
+		return model, nil
+	case "/help":
+		model.helpOpen = !model.helpOpen
+		return model, nil
+	case "/status":
+		model.snapshot = model.controller.Snapshot()
+		model.status = statusSummary(model.snapshot.Connected, model.snapshot.QueryTotal)
+		return model, nil
+	case "/quit":
+		return model, model.startShutdown(true, "Quitting safely")
+	case "", "/":
+		return model, nil
+	default:
+		model.err = fmt.Errorf("unknown command %q", raw)
+		model.status = "Use /help to see available commands."
+		return model, nil
+	}
+}
+
+func (model *Model) handleSettingsKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if key.String() == "ctrl+c" {
+		model.returnMode = modeSettings
+		model.mode = modeConfirmExit
+		return model, nil
+	}
+	if key.String() == "ctrl+s" {
+		value, err := model.settingsValue()
+		if err != nil {
+			model.err = err
+			return model, nil
+		}
+		model.busy = true
+		model.operation = "Saving settings"
+		model.err = nil
+		return model, runOperation(model.controller, "settings", false,
+			model.latencyGeneration, func(ctx context.Context) error {
+				return model.controller.ApplySettings(ctx, value)
+			})
+	}
+
+	field := &model.settings.fields[model.settings.active]
+	switch key.Type {
+	case tea.KeyEsc:
+		model.mode = modeHome
+		model.status = "Settings changes canceled."
+	case tea.KeyTab:
+		model.settings.active = (model.settings.active + 1) % len(model.settings.fields)
+	case tea.KeyShiftTab:
+		model.settings.active--
+		if model.settings.active < 0 {
+			model.settings.active = len(model.settings.fields) - 1
+		}
+	case tea.KeyBackspace:
+		field.backspace()
+	case tea.KeyDelete:
+		field.delete()
+	case tea.KeyLeft:
+		field.move(-1)
+	case tea.KeyRight:
+		field.move(1)
+	case tea.KeyHome:
+		field.cursor = 0
+	case tea.KeyEnd:
+		field.cursor = len(field.runes)
+	case tea.KeySpace:
+		field.insert(' ')
+	case tea.KeyRunes:
+		field.insert(key.Runes...)
+	}
+	return model, nil
+}
+
+func (model *Model) settingsValue() (storage.Settings, error) {
+	interval, err := time.ParseDuration(strings.TrimSpace(model.settings.fields[1].String()))
+	if err != nil {
+		return storage.Settings{}, fmt.Errorf("latency interval: %w", err)
+	}
+	value := storage.Settings{
+		SchemaVersion:      storage.CurrentSchemaVersion,
+		DoHURL:             strings.TrimSpace(model.settings.fields[0].String()),
+		LatencyInterval:    interval,
+		LatencyCheckDomain: strings.TrimSpace(model.settings.fields[2].String()),
+		LatencyCheckPath:   strings.TrimSpace(model.settings.fields[3].String()),
+	}
+	if err := value.Validate(); err != nil {
+		return storage.Settings{}, err
+	}
+	return value, nil
+}
+
+func (model *Model) startOperation(name string, operation func(context.Context) error) tea.Cmd {
+	model.busy = true
+	model.operation = title(name)
+	model.err = nil
+	return runOperation(model.controller, name, false, model.latencyGeneration, operation)
+}
+
+func (model *Model) startShutdown(quit bool, label string) tea.Cmd {
+	model.busy = true
+	model.checking = false
+	model.operation = label
+	model.err = nil
+	model.quitOnDone = quit
+	model.latencyGeneration++
+	return runOperation(model.controller, "shutdown", quit,
+		model.latencyGeneration, model.controller.Shutdown)
+}
+
+func (model *Model) upsertQuery(event dns.QueryEvent) {
+	for index := len(model.logs) - 1; index >= 0; index-- {
+		if model.logs[index].ID == event.ID {
+			model.logs[index] = event
+			return
+		}
+	}
+	model.logs = append(model.logs, event)
+	if len(model.logs) > config.MaxLogEntries {
+		drop := len(model.logs) - config.MaxLogEntries
+		model.logs = append([]dns.QueryEvent(nil), model.logs[drop:]...)
+		if model.selected >= 0 {
+			model.selected -= drop
+		}
+	}
+	if model.followTail {
+		model.selectTail()
+	}
+}
+
+func (model *Model) scroll(delta int) {
+	if len(model.logs) == 0 {
+		return
+	}
+	if model.selected < 0 {
+		model.selected = len(model.logs) - 1
+	}
+	model.selected += delta
+	model.clampSelection()
+	model.followTail = model.selected == len(model.logs)-1
+}
+
+func (model *Model) clampSelection() {
+	if len(model.logs) == 0 {
+		model.selected = -1
+		return
+	}
+	if model.selected < 0 {
+		model.selected = 0
+	}
+	if model.selected >= len(model.logs) {
+		model.selected = len(model.logs) - 1
+	}
+}
+
+func (model *Model) selectTail() {
+	model.selected = len(model.logs) - 1
+	model.followTail = true
+}
+
+func title(value string) string {
+	if value == "" {
+		return "Operation"
+	}
+	runes := []rune(value)
+	runes[0] = unicode.ToUpper(runes[0])
+	return string(runes)
+}
+
+func statusSummary(connected bool, queries uint64) string {
+	state := "disconnected"
+	if connected {
+		state = "connected"
+	}
+	return fmt.Sprintf("Netsieve is %s; %d queries received this run.", state, queries)
+}

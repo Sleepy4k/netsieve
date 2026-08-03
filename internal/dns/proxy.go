@@ -1,0 +1,485 @@
+package dns
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"netsieve/internal/config"
+)
+
+// Proxy receives local UDP DNS queries and forwards them to one pinned
+// RFC 8484 endpoint. Construct a new Proxy to change endpoints.
+type Proxy struct {
+	endpoint      string
+	listenAddr    string
+	latencyDomain string
+	latencyPath   string
+
+	clientMu      sync.Mutex
+	client        *http.Client
+	latencyClient *http.Client
+
+	lifecycleMu sync.Mutex
+	run         *proxyRun
+	cleanup     <-chan struct{}
+	running     atomic.Bool
+
+	events chan QueryEvent
+	errors chan error
+	nextID atomic.Uint64
+	counts proxyCounters
+}
+
+type proxyCounters struct {
+	received  atomic.Uint64
+	succeeded atomic.Uint64
+	failed    atomic.Uint64
+	dropped   atomic.Uint64
+}
+
+type proxyRun struct {
+	ctx          context.Context
+	cancel       context.CancelFunc
+	connection   *net.UDPConn
+	slots        chan struct{}
+	listenerDone chan struct{}
+	workers      sync.WaitGroup
+	workersMu    sync.Mutex
+	accepting    bool
+	stopOnce     sync.Once
+	done         chan struct{}
+}
+
+// NewProxy returns a stopped proxy. An empty argument selects the related
+// runtime default. latencyDomain must identify a real host, not the DNS root.
+func NewProxy(endpoint, listenAddr, latencyDomain string) *Proxy {
+	return NewProxyWithLatency(endpoint, listenAddr, latencyDomain, config.DefaultLatencyCheckPath)
+}
+
+// NewProxyWithLatency returns a stopped proxy with an explicit HTTP health
+// target. The health target is intentionally separate from the RFC 8484 DoH
+// endpoint so latency checks never generate DNS queries or root lookups.
+func NewProxyWithLatency(endpoint, listenAddr, latencyDomain, latencyPath string) *Proxy {
+	if endpoint == "" {
+		endpoint = config.DefaultDoHURL
+	}
+	if listenAddr == "" {
+		listenAddr = config.DefaultListenAddr
+	}
+	if latencyDomain == "" {
+		latencyDomain = config.DefaultLatencyCheckDomain
+	}
+	if latencyPath == "" {
+		latencyPath = config.DefaultLatencyCheckPath
+	}
+	return &Proxy{
+		endpoint:      endpoint,
+		listenAddr:    listenAddr,
+		latencyDomain: latencyDomain,
+		latencyPath:   latencyPath,
+		events:        make(chan QueryEvent, config.MaxEventBuffer),
+		errors:        make(chan error, 4),
+	}
+}
+
+// Prepare resolves and pins the endpoint's current addresses. Call it before
+// redirecting system DNS. It is safe and inexpensive to call repeatedly.
+func (p *Proxy) Prepare(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, err := encodeDNSName(p.latencyDomain); err != nil {
+		return fmt.Errorf("invalid latency-check domain %q: %w", p.latencyDomain, err)
+	}
+	p.clientMu.Lock()
+	defer p.clientMu.Unlock()
+	if p.client != nil {
+		if p.latencyClient == nil {
+			p.latencyClient = p.client
+		}
+		return nil
+	}
+	client, err := newDoHClient(ctx, p.endpoint, config.DefaultTimeout)
+	if err != nil {
+		return err
+	}
+	probeURL, err := p.latencyURL()
+	if err != nil {
+		client.CloseIdleConnections()
+		return err
+	}
+	latencyClient, err := newDoHClient(ctx, probeURL, config.HealthCheckTimeout)
+	if err != nil {
+		client.CloseIdleConnections()
+		return fmt.Errorf("prepare latency endpoint: %w", err)
+	}
+	p.client = client
+	p.latencyClient = latencyClient
+	return nil
+}
+
+func (p *Proxy) prepareLatencyClient(ctx context.Context) error {
+	p.clientMu.Lock()
+	defer p.clientMu.Unlock()
+	if p.latencyClient != nil {
+		return nil
+	}
+	probeURL, err := p.latencyURL()
+	if err != nil {
+		return err
+	}
+	client, err := newDoHClient(ctx, probeURL, config.HealthCheckTimeout)
+	if err != nil {
+		return err
+	}
+	p.latencyClient = client
+	return nil
+}
+
+// RebindNetwork refreshes the pinned upstream transport after the host's
+// active network adapter changes. The replacement is prepared before the old
+// transport is discarded, so in-flight requests can complete safely.
+func (p *Proxy) RebindNetwork(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	client, err := newDoHClient(ctx, p.endpoint, config.DefaultTimeout)
+	if err != nil {
+		return fmt.Errorf("refresh DoH transport: %w", err)
+	}
+	probeURL, err := p.latencyURL()
+	if err != nil {
+		client.CloseIdleConnections()
+		return err
+	}
+	latencyClient, err := newDoHClient(ctx, probeURL, config.HealthCheckTimeout)
+	if err != nil {
+		client.CloseIdleConnections()
+		return fmt.Errorf("refresh latency transport: %w", err)
+	}
+
+	p.clientMu.Lock()
+	previousClient := p.client
+	previousLatency := p.latencyClient
+	p.client = client
+	p.latencyClient = latencyClient
+	p.clientMu.Unlock()
+
+	if previousClient != nil {
+		previousClient.CloseIdleConnections()
+	}
+	if previousLatency != nil && previousLatency != previousClient {
+		previousLatency.CloseIdleConnections()
+	}
+	return nil
+}
+
+func (p *Proxy) latencyURL() (string, error) {
+	parsed, err := url.Parse(p.endpoint)
+	if err != nil || parsed.Scheme == "" {
+		return "", fmt.Errorf("invalid DoH endpoint for latency probe: %w", err)
+	}
+	if _, err := url.ParseRequestURI(p.latencyPath); err != nil || !strings.HasPrefix(p.latencyPath, "/") {
+		return "", fmt.Errorf("invalid latency probe path %q", p.latencyPath)
+	}
+	if port := parsed.Port(); port != "" {
+		parsed.Host = net.JoinHostPort(p.latencyDomain, port)
+	} else {
+		parsed.Host = p.latencyDomain
+	}
+	parsed.Path = p.latencyPath
+	parsed.RawPath = ""
+	parsed.RawQuery = ""
+	parsed.Fragment = ""
+	return parsed.String(), nil
+}
+
+// Start prepares the upstream, binds the UDP address, and starts listening.
+// It is idempotent and safe to use after Stop.
+func (p *Proxy) Start() error {
+	prepareCtx, cancel := context.WithTimeout(context.Background(), config.DefaultTimeout)
+	err := p.Prepare(prepareCtx)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("prepare DoH upstream: %w", err)
+	}
+
+	for {
+		p.lifecycleMu.Lock()
+		if p.run != nil {
+			p.lifecycleMu.Unlock()
+			return nil
+		}
+		cleanup := p.cleanup
+		if cleanup != nil {
+			p.lifecycleMu.Unlock()
+			<-cleanup
+			continue
+		}
+
+		address, err := net.ResolveUDPAddr("udp", p.listenAddr)
+		if err != nil {
+			p.lifecycleMu.Unlock()
+			return fmt.Errorf("resolve DNS listen address: %w", err)
+		}
+		connection, err := net.ListenUDP("udp", address)
+		if err != nil {
+			p.lifecycleMu.Unlock()
+			return fmt.Errorf("listen for DNS queries: %w", err)
+		}
+		ctx, cancelRun := context.WithCancel(context.Background())
+		run := &proxyRun{
+			ctx:          ctx,
+			cancel:       cancelRun,
+			connection:   connection,
+			slots:        make(chan struct{}, config.MaxConcurrentQueries),
+			listenerDone: make(chan struct{}),
+			done:         make(chan struct{}),
+			accepting:    true,
+		}
+		p.run = run
+		p.running.Store(true)
+		p.lifecycleMu.Unlock()
+
+		go p.listen(run)
+		return nil
+	}
+}
+
+// Stop cancels pending requests, closes the listener, and waits for all
+// listener and worker goroutines. It is safe to call repeatedly.
+func (p *Proxy) Stop() {
+	p.lifecycleMu.Lock()
+	run := p.run
+	if run == nil {
+		cleanup := p.cleanup
+		p.lifecycleMu.Unlock()
+		if cleanup != nil {
+			<-cleanup
+		}
+		p.closeIdleClients()
+		return
+	}
+	p.run = nil
+	p.running.Store(false)
+	p.cleanup = run.done
+	p.lifecycleMu.Unlock()
+
+	p.stopRun(run)
+	<-run.done
+}
+
+func (p *Proxy) stopRun(run *proxyRun) {
+	run.stopOnce.Do(func() {
+		run.cancel()
+		_ = run.connection.Close()
+		go func() {
+			<-run.listenerDone
+			run.workers.Wait()
+			p.closeIdleClients()
+			close(run.done)
+
+			p.lifecycleMu.Lock()
+			if p.cleanup == run.done {
+				p.cleanup = nil
+			}
+			p.lifecycleMu.Unlock()
+		}()
+	})
+}
+
+func (p *Proxy) closeIdleClients() {
+	p.clientMu.Lock()
+	defer p.clientMu.Unlock()
+	if p.client != nil {
+		p.client.CloseIdleConnections()
+	}
+	if p.latencyClient != nil && p.latencyClient != p.client {
+		p.latencyClient.CloseIdleConnections()
+	}
+}
+
+func (p *Proxy) listen(run *proxyRun) {
+	listenerErr := p.runListenLoop(run)
+	run.workersMu.Lock()
+	run.accepting = false
+	run.workersMu.Unlock()
+	close(run.listenerDone)
+
+	// A fatal listener error transitions the proxy to stopped even without an
+	// explicit Stop call. The same cleanup path also cancels its workers.
+	p.lifecycleMu.Lock()
+	ownsLifecycle := p.run == run
+	if ownsLifecycle {
+		p.run = nil
+		p.running.Store(false)
+		p.cleanup = run.done
+	}
+	p.lifecycleMu.Unlock()
+	if ownsLifecycle {
+		if listenerErr != nil {
+			p.emitError(fmt.Errorf("DNS listener stopped unexpectedly: %w", listenerErr))
+		}
+		p.stopRun(run)
+	}
+}
+
+func (p *Proxy) runListenLoop(run *proxyRun) error {
+	buffer := make([]byte, config.MaxDNSMessageSize)
+	for {
+		n, clientAddress, err := run.connection.ReadFromUDP(buffer)
+		if err != nil {
+			if run.ctx.Err() != nil {
+				return nil
+			}
+			if errors.Is(err, net.ErrClosed) {
+				return err
+			}
+			if temporary, ok := err.(net.Error); ok && temporary.Temporary() {
+				continue
+			}
+			return err
+		}
+		if n == 0 || clientAddress == nil {
+			continue
+		}
+		packet := append([]byte(nil), buffer[:n]...)
+		p.accept(run, packet, clientAddress)
+	}
+}
+
+func (p *Proxy) accept(run *proxyRun, packet []byte, clientAddress *net.UDPAddr) {
+	now := time.Now()
+	id := p.nextID.Add(1)
+	question, parseErr := firstQuestion(packet)
+	domain, queryType := "<invalid>", "UNKNOWN"
+	if parseErr == nil {
+		domain = question.name
+		queryType = qtypeName(question.type_)
+	}
+	event := QueryEvent{
+		ID:          id,
+		Time:        now,
+		Domain:      domain,
+		Type:        queryType,
+		Client:      clientAddress.String(),
+		Status:      QueryPending,
+		RequestSize: len(packet),
+	}
+	p.counts.received.Add(1)
+	p.emit(event)
+
+	if parseErr != nil {
+		p.counts.failed.Add(1)
+		event.Status = QueryError
+		event.Duration = time.Since(now)
+		event.Error = parseErr.Error()
+		responseSize, writeErr := p.writeServerFailure(run, packet, clientAddress)
+		event.ResponseSize = responseSize
+		if writeErr != nil {
+			event.Error += "; write DNS error response: " + writeErr.Error()
+		}
+		p.emit(event)
+		return
+	}
+
+	select {
+	case run.slots <- struct{}{}:
+		run.workersMu.Lock()
+		if !run.accepting {
+			run.workersMu.Unlock()
+			<-run.slots
+			p.counts.failed.Add(1)
+			event.Status = QueryError
+			event.Duration = time.Since(now)
+			event.Error = "proxy listener is stopping"
+			p.emit(event)
+			return
+		}
+		run.workers.Add(1)
+		run.workersMu.Unlock()
+		go func() {
+			defer run.workers.Done()
+			defer func() { <-run.slots }()
+			p.forward(run, packet, clientAddress, event)
+		}()
+	default:
+		p.counts.dropped.Add(1)
+		event.Status = QueryDropped
+		event.Duration = time.Since(now)
+		event.Error = "proxy is at its concurrent query limit"
+		responseSize, writeErr := p.writeServerFailure(run, packet, clientAddress)
+		event.ResponseSize = responseSize
+		if writeErr != nil {
+			event.Error += "; write DNS error response: " + writeErr.Error()
+		}
+		p.emit(event)
+	}
+}
+
+func (p *Proxy) emit(event QueryEvent) {
+	select {
+	case p.events <- event:
+	default:
+	}
+}
+
+func (p *Proxy) emitError(err error) {
+	select {
+	case p.errors <- err:
+	default:
+	}
+}
+
+func (p *Proxy) writeServerFailure(run *proxyRun, packet []byte, clientAddress *net.UDPAddr) (int, error) {
+	response := buildServerFailure(packet)
+	if len(response) == 0 {
+		return 0, nil
+	}
+	_, err := run.connection.WriteToUDP(response, clientAddress)
+	if err != nil {
+		return 0, err
+	}
+	return len(response), nil
+}
+
+// Events returns a stable, process-lifetime stream. Delivery never blocks DNS
+// forwarding; consumers should drain it continuously while displaying logs.
+func (p *Proxy) Events() <-chan QueryEvent { return p.events }
+
+// Errors returns a stable stream of fatal listener errors. When a value is
+// received IsRunning has already transitioned to false. Delivery is buffered
+// and nonblocking so error reporting can never stall cleanup.
+func (p *Proxy) Errors() <-chan error { return p.errors }
+
+// Stats returns a consistent snapshot of atomic counters.
+func (p *Proxy) Stats() Stats {
+	return Stats{
+		Received:  p.counts.received.Load(),
+		Succeeded: p.counts.succeeded.Load(),
+		Failed:    p.counts.failed.Load(),
+		Dropped:   p.counts.dropped.Load(),
+	}
+}
+
+// IsRunning reports whether the current listener is active.
+func (p *Proxy) IsRunning() bool { return p.running.Load() }
+
+// Addr returns the currently bound UDP address, or nil while stopped.
+func (p *Proxy) Addr() *net.UDPAddr {
+	p.lifecycleMu.Lock()
+	defer p.lifecycleMu.Unlock()
+	if p.run == nil {
+		return nil
+	}
+	address, _ := p.run.connection.LocalAddr().(*net.UDPAddr)
+	return copyUDPAddr(address)
+}

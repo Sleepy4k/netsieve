@@ -1,0 +1,125 @@
+package dns
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+func newDoHClient(ctx context.Context, endpoint string, timeout time.Duration) (*http.Client, error) {
+	parsed, err := url.Parse(endpoint)
+	if err != nil {
+		return nil, fmt.Errorf("invalid DoH endpoint: %w", err)
+	}
+	if parsed.Scheme != "https" && parsed.Scheme != "http" {
+		return nil, errors.New("DoH endpoint must use http or https")
+	}
+	if parsed.Hostname() == "" {
+		return nil, errors.New("DoH endpoint has no hostname")
+	}
+	if parsed.User != nil || parsed.Fragment != "" {
+		return nil, errors.New("DoH endpoint must not contain credentials or a fragment")
+	}
+
+	host := parsed.Hostname()
+	port := parsed.Port()
+	if port == "" {
+		if parsed.Scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	ips, err := resolveEndpoint(ctx, host)
+	if err != nil {
+		return nil, fmt.Errorf("resolve DoH endpoint %q: %w", host, err)
+	}
+
+	dialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
+	var nextIP atomic.Uint32
+	transport := defaultTransport()
+	transport.Proxy = nil
+	transport.DisableCompression = true
+	transport.ForceAttemptHTTP2 = true
+	transport.MaxIdleConns = 8
+	transport.MaxIdleConnsPerHost = 8
+	transport.IdleConnTimeout = 30 * time.Second
+	if parsed.Scheme == "https" {
+		if transport.TLSClientConfig == nil {
+			transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		} else {
+			transport.TLSClientConfig = transport.TLSClientConfig.Clone()
+			transport.TLSClientConfig.MinVersion = tls.VersionTLS12
+		}
+	}
+	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		requestHost, requestPort, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		if !strings.EqualFold(requestHost, host) || requestPort != port {
+			return nil, fmt.Errorf("refusing unexpected upstream target %q", address)
+		}
+
+		start := int(nextIP.Add(1)-1) % len(ips)
+		var dialErr error
+		for offset := range ips {
+			ip := ips[(start+offset)%len(ips)]
+			connection, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), requestPort))
+			if err == nil {
+				return connection, nil
+			}
+			dialErr = err
+		}
+		return nil, dialErr
+	}
+
+	return &http.Client{
+		Transport: transport,
+		Timeout:   timeout,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}, nil
+}
+
+func defaultTransport() *http.Transport {
+	if transport, ok := http.DefaultTransport.(*http.Transport); ok && transport != nil {
+		return transport.Clone()
+	}
+	return (&http.Transport{}).Clone()
+}
+
+func resolveEndpoint(ctx context.Context, host string) ([]net.IP, error) {
+	if ip := net.ParseIP(host); ip != nil {
+		return []net.IP{ip}, nil
+	}
+	addresses, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{}, len(addresses))
+	ips := make([]net.IP, 0, len(addresses))
+	for _, address := range addresses {
+		if address.IP == nil {
+			continue
+		}
+		key := address.IP.String()
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		ips = append(ips, append(net.IP(nil), address.IP...))
+	}
+	if len(ips) == 0 {
+		return nil, errors.New("hostname returned no IP addresses")
+	}
+	return ips, nil
+}

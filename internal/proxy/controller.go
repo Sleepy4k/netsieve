@@ -1,0 +1,703 @@
+// Package proxy coordinates the DNS proxy, operating-system DNS routing, and
+// persisted user settings. It deliberately contains no terminal UI code.
+package proxy
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"netsieve/internal/config"
+	"netsieve/internal/dns"
+	"netsieve/internal/storage"
+	"netsieve/pkg/platform"
+)
+
+// Snapshot is an immutable view of the controller state for presentation.
+type Snapshot struct {
+	Connected  bool
+	Running    bool
+	Endpoint   string
+	ListenAddr string
+	Adapter    string
+	Latency    time.Duration
+	LatencyErr error
+	QueryTotal uint64
+	Settings   storage.Settings
+	DNSState   State
+}
+
+// SettingsStore is the persistence surface used by Controller.
+type SettingsStore interface {
+	Save(storage.Settings) error
+}
+
+type proxy interface {
+	Prepare(context.Context) error
+	Start() error
+	Stop()
+	IsRunning() bool
+	Stats() dns.Stats
+	Events() <-chan dns.QueryEvent
+	Errors() <-chan error
+	MeasureLatency(context.Context) (time.Duration, error)
+}
+
+type networkRebinder interface {
+	RebindNetwork(context.Context) error
+}
+
+type dnsManager interface {
+	Redirect(context.Context) error
+	Restore(context.Context) error
+	State() State
+}
+
+type proxyFactory func(endpoint, listenAddr, latencyDomain, latencyPath string) proxy
+
+// Config contains the runtime dependencies and initial settings.
+type Config struct {
+	Settings   storage.Settings
+	Store      SettingsStore
+	ListenAddr string
+	Adapter    string
+}
+
+// Controller serializes lifecycle changes and exposes a stable event stream
+// even when settings cause the underlying proxy to be replaced.
+type Controller struct {
+	opMu sync.Mutex
+	mu   sync.RWMutex
+
+	settings   storage.Settings
+	store      SettingsStore
+	listenAddr string
+	adapter    string
+	proxy      proxy
+	manager    dnsManager
+	newProxy   proxyFactory
+	newManager func(string) dnsManager
+
+	connected  bool
+	shutdown   bool
+	latency    time.Duration
+	latencyErr error
+	queryBase  uint64
+
+	events        chan dns.QueryEvent
+	errors        chan error
+	relayCancel   context.CancelFunc
+	relayWG       sync.WaitGroup
+	adapterCancel context.CancelFunc
+	adapterWG     sync.WaitGroup
+}
+
+// New constructs a production controller without changing system DNS.
+func New(runtime Config) (*Controller, error) {
+	if err := runtime.Settings.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid settings: %w", err)
+	}
+	listenAddr := strings.TrimSpace(runtime.ListenAddr)
+	if listenAddr == "" {
+		listenAddr = config.DefaultListenAddr
+	}
+	adapter := strings.TrimSpace(runtime.Adapter)
+	if adapter == "" {
+		adapter = platform.PrimaryAdapter()
+	}
+
+	newProxy := func(endpoint, listen, latencyDomain, latencyPath string) proxy {
+		return dns.NewProxyWithLatency(endpoint, listen, latencyDomain, latencyPath)
+	}
+	controller := newController(runtime.Settings, runtime.Store, listenAddr, adapter,
+		newProxy, NewManager(adapter))
+	controller.startAdapterWatcher()
+	return controller, nil
+}
+
+func newController(
+	initial storage.Settings,
+	store SettingsStore,
+	listenAddr, adapter string,
+	newProxy proxyFactory,
+	manager dnsManager,
+) *Controller {
+	controller := &Controller{
+		settings:   initial,
+		store:      store,
+		listenAddr: listenAddr,
+		adapter:    adapter,
+		manager:    manager,
+		newProxy:   newProxy,
+		newManager: func(adapter string) dnsManager { return NewManager(adapter) },
+		events:     make(chan dns.QueryEvent, config.MaxEventBuffer),
+		errors:     make(chan error, 8),
+	}
+	canonical := initial.Normalized()
+	controller.settings = canonical
+	controller.proxy = newProxy(canonical.DoHURL, listenAddr, canonical.LatencyCheckDomain, canonical.LatencyCheckPath)
+	controller.startRelayLocked(controller.proxy)
+	return controller
+}
+
+// Events returns the controller's stable query event stream.
+func (controller *Controller) Events() <-chan dns.QueryEvent {
+	return controller.events
+}
+
+// Errors returns a stable stream of asynchronous proxy lifecycle failures.
+func (controller *Controller) Errors() <-chan error {
+	return controller.errors
+}
+
+// Snapshot returns a race-free copy of current application state.
+func (controller *Controller) Snapshot() Snapshot {
+	controller.mu.RLock()
+	defer controller.mu.RUnlock()
+
+	total := controller.queryBase
+	if controller.proxy != nil {
+		total += controller.proxy.Stats().Received
+	}
+	state := StateOriginal
+	if controller.manager != nil {
+		state = controller.manager.State()
+	}
+	listenerRunning := controller.proxy != nil && controller.proxy.IsRunning()
+	return Snapshot{
+		Connected:  controller.connected && listenerRunning,
+		Running:    listenerRunning,
+		Endpoint:   controller.settings.DoHURL,
+		ListenAddr: controller.listenAddr,
+		Adapter:    controller.adapter,
+		Latency:    controller.latency,
+		LatencyErr: controller.latencyErr,
+		QueryTotal: total,
+		Settings:   controller.settings,
+		DNSState:   state,
+	}
+}
+
+// Connect starts the local listener before redirecting operating-system DNS.
+func (controller *Controller) Connect(ctx context.Context) error {
+	controller.opMu.Lock()
+	defer controller.opMu.Unlock()
+
+	controller.mu.RLock()
+	if controller.shutdown {
+		controller.mu.RUnlock()
+		return errors.New("controller is shut down")
+	}
+	current := controller.proxy
+	if controller.connected && current.IsRunning() {
+		controller.mu.RUnlock()
+		return nil
+	}
+	controller.mu.RUnlock()
+
+	if err := current.Prepare(ctx); err != nil {
+		return fmt.Errorf("prepare DoH endpoint: %w", err)
+	}
+	if err := current.Start(); err != nil {
+		return fmt.Errorf("start local DNS proxy at %s: %w", controller.listenAddr, err)
+	}
+	if err := controller.manager.Redirect(ctx); err != nil {
+		// An uncertain redirect may already point the OS at loopback. In that
+		// state the listener is the user's only working DNS path.
+		if controller.manager.State() == StateOriginal {
+			current.Stop()
+		}
+		controller.mu.Lock()
+		controller.connected = controller.manager.State() != StateOriginal
+		controller.mu.Unlock()
+		return fmt.Errorf("redirect system DNS (proxy kept active when state is uncertain): %w", err)
+	}
+
+	controller.mu.Lock()
+	controller.connected = true
+	controller.mu.Unlock()
+	return nil
+}
+
+// Disconnect restores system DNS before stopping the proxy. On any restore
+// failure the listener stays alive so a loopback-configured host keeps DNS.
+func (controller *Controller) Disconnect(ctx context.Context) error {
+	controller.opMu.Lock()
+	defer controller.opMu.Unlock()
+	return controller.disconnectLocked(ctx, false)
+}
+
+func (controller *Controller) disconnectLocked(ctx context.Context, shuttingDown bool) error {
+	controller.mu.RLock()
+	current := controller.proxy
+	connected := controller.connected
+	alreadyShutdown := controller.shutdown
+	controller.mu.RUnlock()
+
+	if alreadyShutdown {
+		return nil
+	}
+	if connected || controller.manager.State() != StateOriginal {
+		if err := controller.manager.Restore(ctx); err != nil {
+			return fmt.Errorf("restore system DNS; local proxy remains active: %w", err)
+		}
+	}
+
+	if current != nil {
+		current.Stop()
+	}
+	controller.mu.Lock()
+	controller.connected = false
+	if shuttingDown {
+		controller.shutdown = true
+	}
+	controller.mu.Unlock()
+	return nil
+}
+
+// Shutdown safely restores DNS and releases resources. It is idempotent. A
+// failed restore intentionally leaves the controller live so callers can retry.
+func (controller *Controller) Shutdown(ctx context.Context) error {
+	controller.opMu.Lock()
+	err := controller.disconnectLocked(ctx, true)
+	controller.opMu.Unlock()
+	if err != nil {
+		return err
+	}
+	controller.stopAdapterWatcher()
+	controller.stopRelay()
+	return nil
+}
+
+func (controller *Controller) startAdapterWatcher() {
+	ctx, cancel := context.WithCancel(context.Background())
+	controller.mu.Lock()
+	controller.adapterCancel = cancel
+	controller.mu.Unlock()
+
+	controller.adapterWG.Add(1)
+	go func() {
+		defer controller.adapterWG.Done()
+		ticker := time.NewTicker(config.AdapterPollInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				adapter, err := platform.DetectPrimaryAdapter()
+				if err != nil || strings.TrimSpace(adapter) == "" {
+					continue
+				}
+				controller.rebindAdapter(adapter)
+			}
+		}
+	}()
+}
+
+func (controller *Controller) stopAdapterWatcher() {
+	controller.mu.Lock()
+	cancel := controller.adapterCancel
+	controller.adapterCancel = nil
+	controller.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	controller.adapterWG.Wait()
+}
+
+func (controller *Controller) rebindAdapter(nextAdapter string) {
+	nextAdapter = strings.TrimSpace(nextAdapter)
+	if nextAdapter == "" {
+		return
+	}
+
+	controller.opMu.Lock()
+	defer controller.opMu.Unlock()
+
+	controller.mu.RLock()
+	if controller.shutdown || nextAdapter == controller.adapter {
+		controller.mu.RUnlock()
+		return
+	}
+	currentAdapter := controller.adapter
+	currentProxy := controller.proxy
+	currentManager := controller.manager
+	wasConnected := controller.connected || currentManager.State() != StateOriginal
+	newManager := controller.newManager
+	controller.mu.RUnlock()
+
+	if !wasConnected {
+		if rebinder, ok := currentProxy.(networkRebinder); ok {
+			ctx, cancel := context.WithTimeout(context.Background(), config.ShutdownTimeout)
+			err := rebinder.RebindNetwork(ctx)
+			cancel()
+			if err != nil {
+				controller.emitError(fmt.Errorf("active adapter changed from %s to %s; refresh upstream before the next connection: %w", currentAdapter, nextAdapter, err))
+				return
+			}
+		}
+		controller.mu.Lock()
+		controller.adapter = nextAdapter
+		controller.manager = newManager(nextAdapter)
+		controller.mu.Unlock()
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), config.ShutdownTimeout)
+	defer cancel()
+	if err := currentManager.Restore(ctx); err != nil {
+		controller.mu.Lock()
+		controller.connected = false
+		controller.mu.Unlock()
+		controller.emitError(fmt.Errorf("active adapter changed from %s to %s; restore old adapter before rebinding: %w", currentAdapter, nextAdapter, err))
+		return
+	}
+
+	if rebinder, ok := currentProxy.(networkRebinder); ok {
+		if err := rebinder.RebindNetwork(ctx); err != nil {
+			currentProxy.Stop()
+			controller.mu.Lock()
+			controller.connected = false
+			controller.mu.Unlock()
+			controller.emitError(fmt.Errorf("active adapter changed from %s to %s; upstream refresh failed and system DNS was left original: %w", currentAdapter, nextAdapter, err))
+			return
+		}
+	}
+	if !currentProxy.IsRunning() {
+		if err := currentProxy.Start(); err != nil {
+			controller.mu.Lock()
+			controller.connected = false
+			controller.mu.Unlock()
+			controller.emitError(fmt.Errorf("active adapter changed from %s to %s; restart local proxy before redirecting: %w", currentAdapter, nextAdapter, err))
+			return
+		}
+	}
+
+	candidateManager := newManager(nextAdapter)
+	if err := candidateManager.Redirect(ctx); err != nil {
+		state := candidateManager.State()
+		if state == StateOriginal {
+			currentProxy.Stop()
+			controller.mu.Lock()
+			controller.connected = false
+			controller.mu.Unlock()
+		} else {
+			controller.mu.Lock()
+			controller.adapter = nextAdapter
+			controller.manager = candidateManager
+			controller.connected = currentProxy.IsRunning()
+			controller.mu.Unlock()
+		}
+		controller.emitError(fmt.Errorf("active adapter changed from %s to %s; redirect new adapter: %w", currentAdapter, nextAdapter, err))
+		return
+	}
+
+	controller.mu.Lock()
+	controller.adapter = nextAdapter
+	controller.manager = candidateManager
+	controller.connected = currentProxy.IsRunning()
+	controller.mu.Unlock()
+}
+
+// RefreshLatency performs an immediate HTTP health probe using the active proxy.
+func (controller *Controller) RefreshLatency(ctx context.Context) error {
+	controller.opMu.Lock()
+	defer controller.opMu.Unlock()
+
+	controller.mu.RLock()
+	if controller.shutdown {
+		controller.mu.RUnlock()
+		return errors.New("controller is shut down")
+	}
+	current := controller.proxy
+	controller.mu.RUnlock()
+
+	latency, err := current.MeasureLatency(ctx)
+	controller.mu.Lock()
+	if controller.proxy == current {
+		controller.latency = latency
+		controller.latencyErr = err
+	}
+	controller.mu.Unlock()
+	if err != nil {
+		return fmt.Errorf("measure endpoint latency: %w", err)
+	}
+	return nil
+}
+
+// ApplySettings validates, activates, and persists a new configuration. When
+// connected, endpoint changes use a restore/recreate/reconnect transaction.
+func (controller *Controller) ApplySettings(ctx context.Context, next storage.Settings) error {
+	if err := next.Validate(); err != nil {
+		return err
+	}
+
+	controller.opMu.Lock()
+	defer controller.opMu.Unlock()
+
+	controller.mu.RLock()
+	if controller.shutdown {
+		controller.mu.RUnlock()
+		return errors.New("controller is shut down")
+	}
+	previous := controller.settings
+	current := controller.proxy
+	connected := controller.connected
+	controller.mu.RUnlock()
+
+	next = next.Normalized()
+	recreate := previous.DoHURL != next.DoHURL ||
+		previous.LatencyCheckDomain != next.LatencyCheckDomain ||
+		previous.LatencyCheckPath != next.LatencyCheckPath
+	if !recreate {
+		if controller.store != nil {
+			if err := controller.store.Save(next); err != nil {
+				return fmt.Errorf("save settings: %w", err)
+			}
+		}
+		controller.mu.Lock()
+		controller.settings = next
+		if previous.LatencyInterval != next.LatencyInterval {
+			controller.latency = 0
+			controller.latencyErr = nil
+		}
+		controller.mu.Unlock()
+		return nil
+	}
+
+	candidate := controller.newProxy(next.DoHURL, controller.listenAddr, next.LatencyCheckDomain, next.LatencyCheckPath)
+	if !connected && controller.manager.State() == StateOriginal {
+		if err := candidate.Prepare(ctx); err != nil {
+			return fmt.Errorf("prepare new DoH endpoint: %w", err)
+		}
+		if controller.store != nil {
+			if err := controller.store.Save(next); err != nil {
+				return fmt.Errorf("save settings: %w", err)
+			}
+		}
+		oldCount := current.Stats().Received
+		current.Stop()
+		controller.installProxy(candidate, next, oldCount, false)
+		return nil
+	}
+
+	if connected || controller.manager.State() != StateOriginal {
+		if err := controller.manager.Restore(ctx); err != nil {
+			return fmt.Errorf("restore system DNS before applying settings; existing proxy remains active: %w", err)
+		}
+	}
+	if !connected {
+		if err := candidate.Prepare(ctx); err != nil {
+			return fmt.Errorf("prepare new DoH endpoint: %w", err)
+		}
+		if controller.store != nil {
+			if err := controller.store.Save(next); err != nil {
+				return fmt.Errorf("save settings: %w", err)
+			}
+		}
+		oldCount := current.Stats().Received
+		current.Stop()
+		controller.installProxy(candidate, next, oldCount, false)
+		return nil
+	}
+
+	oldCount := current.Stats().Received
+	current.Stop()
+	if err := candidate.Prepare(ctx); err != nil {
+		return controller.rollbackSettings(ctx, current, previous, fmt.Errorf("prepare new DoH endpoint: %w", err), connected)
+	}
+	if err := candidate.Start(); err != nil {
+		return controller.rollbackSettings(ctx, current, previous, fmt.Errorf("start reconfigured proxy: %w", err), connected)
+	}
+	if connected {
+		if err := controller.manager.Redirect(ctx); err != nil {
+			if controller.manager.State() != StateOriginal {
+				// The OS may already use loopback. Keep this working candidate
+				// alive and accurately expose the uncertain connected state.
+				controller.installProxy(candidate, next, oldCount, true)
+				return fmt.Errorf("redirect system DNS after applying settings; new proxy kept active: %w", err)
+			}
+			candidate.Stop()
+			return controller.rollbackSettings(ctx, current, previous, fmt.Errorf("redirect system DNS after applying settings: %w", err), true)
+		}
+	}
+
+	controller.installProxy(candidate, next, oldCount, connected)
+	if controller.store != nil {
+		if err := controller.store.Save(next); err != nil {
+			return fmt.Errorf("settings applied but could not be saved: %w", err)
+		}
+	}
+	return nil
+}
+
+func (controller *Controller) rollbackSettings(
+	ctx context.Context,
+	previousProxy proxy,
+	previous storage.Settings,
+	cause error,
+	wasConnected bool,
+) error {
+	if !wasConnected {
+		// The previous stopped proxy is still a valid future listener. It is
+		// installed again without binding until the next Connect call.
+		controller.mu.Lock()
+		controller.settings = previous
+		controller.connected = false
+		controller.mu.Unlock()
+		return cause
+	}
+
+	startErr := previousProxy.Start()
+	var redirectErr error
+	if startErr == nil {
+		redirectErr = controller.manager.Redirect(ctx)
+	}
+	state := controller.manager.State()
+	if redirectErr != nil && state == StateOriginal && startErr == nil {
+		previousProxy.Stop()
+	}
+	controller.mu.Lock()
+	controller.connected = startErr == nil && state != StateOriginal
+	controller.settings = previous
+	controller.mu.Unlock()
+	if startErr != nil || redirectErr != nil {
+		rollbackErrors := []error{cause}
+		if startErr != nil {
+			rollbackErrors = append(rollbackErrors, fmt.Errorf("restart previous proxy: %w", startErr))
+		}
+		if redirectErr != nil {
+			rollbackErrors = append(rollbackErrors, fmt.Errorf("restore previous system DNS route: %w", redirectErr))
+		}
+		return errors.Join(rollbackErrors...)
+	}
+	return cause
+}
+
+func (controller *Controller) installProxy(next proxy, nextSettings storage.Settings, oldCount uint64, connected bool) {
+	controller.mu.Lock()
+	if controller.relayCancel != nil {
+		controller.relayCancel()
+	}
+	controller.proxy = next
+	controller.settings = nextSettings
+	controller.queryBase += oldCount
+	controller.connected = connected
+	controller.latency = 0
+	controller.latencyErr = nil
+	controller.startRelayLocked(next)
+	controller.mu.Unlock()
+}
+
+func (controller *Controller) startRelayLocked(source proxy) {
+	ctx, cancel := context.WithCancel(context.Background())
+	controller.relayCancel = cancel
+	controller.relayWG.Add(2)
+	eventBase := controller.queryBase
+	go func(events <-chan dns.QueryEvent) {
+		defer controller.relayWG.Done()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case event, ok := <-events:
+				if !ok {
+					return
+				}
+				event.ID += eventBase
+				select {
+				case controller.events <- event:
+				default:
+					// Query forwarding must never block on a slow terminal.
+				}
+			}
+		}
+	}(source.Events())
+	go func(failures <-chan error) {
+		defer controller.relayWG.Done()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case err, ok := <-failures:
+				if !ok {
+					return
+				}
+				controller.recoverFatalListener(source, err)
+			}
+		}
+	}(source.Errors())
+}
+
+func (controller *Controller) recoverFatalListener(source proxy, listenerErr error) {
+	controller.opMu.Lock()
+	defer controller.opMu.Unlock()
+
+	controller.mu.RLock()
+	current := controller.proxy
+	shutdown := controller.shutdown
+	controller.mu.RUnlock()
+	if shutdown || current != source {
+		return
+	}
+
+	fatalErr := fmt.Errorf("local DNS listener stopped unexpectedly: %w", listenerErr)
+	if controller.manager.State() == StateOriginal {
+		controller.mu.Lock()
+		controller.connected = false
+		controller.mu.Unlock()
+		controller.emitError(fatalErr)
+		return
+	}
+
+	// Restore host connectivity transactionally. Restart first so DNS keeps
+	// working while restoration commands run; stop only after restore succeeds.
+	restartErr := source.Start()
+	restoreCtx, cancel := context.WithTimeout(context.Background(), config.ShutdownTimeout)
+	restoreErr := controller.manager.Restore(restoreCtx)
+	cancel()
+	if restoreErr == nil {
+		if restartErr == nil {
+			source.Stop()
+		}
+		controller.mu.Lock()
+		controller.connected = false
+		controller.mu.Unlock()
+		controller.emitError(errors.Join(fatalErr,
+			errors.New("system DNS was restored and Netsieve was disconnected")))
+		return
+	}
+
+	controller.mu.Lock()
+	controller.connected = source.IsRunning()
+	controller.mu.Unlock()
+	recoveryErrors := []error{fatalErr, fmt.Errorf("restore system DNS: %w", restoreErr)}
+	if restartErr != nil {
+		recoveryErrors = append(recoveryErrors, fmt.Errorf("restart safety listener: %w", restartErr))
+	}
+	controller.emitError(errors.Join(recoveryErrors...))
+}
+
+func (controller *Controller) emitError(err error) {
+	if err == nil {
+		return
+	}
+	select {
+	case controller.errors <- err:
+	default:
+	}
+}
+
+func (controller *Controller) stopRelay() {
+	controller.mu.Lock()
+	if controller.relayCancel != nil {
+		controller.relayCancel()
+		controller.relayCancel = nil
+	}
+	controller.mu.Unlock()
+	controller.relayWG.Wait()
+}
