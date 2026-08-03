@@ -7,15 +7,15 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-func TestSplitHeader(t *testing.T) {
-	logo, info := SplitHeader(100)
-	if logo != 25 || info != 73 {
-		t.Fatalf("SplitHeader(100) = %d, %d; want 25, 73", logo, info)
+func TestHeaderColumnsUseLogoContentWidth(t *testing.T) {
+	logo, info, stacked := HeaderColumns(100, "NETSIEVE")
+	if logo != 8 || info != 90 || stacked {
+		t.Fatalf("HeaderColumns(100) = %d, %d, %v; want 8, 90, false", logo, info, stacked)
 	}
 
-	logo, info = SplitHeader(40)
-	if logo != 40 || info != 40 {
-		t.Fatalf("SplitHeader(40) = %d, %d; want stacked width", logo, info)
+	logo, info, stacked = HeaderColumns(30, "NETSIEVE")
+	if logo != 30 || info != 30 || !stacked {
+		t.Fatalf("HeaderColumns(30) = %d, %d, %v; want stacked width", logo, info, stacked)
 	}
 }
 
@@ -26,10 +26,13 @@ func TestResponsiveStylesFitRequestedWidth(t *testing.T) {
 		LogHeader(width),
 		LogRow(width, false),
 		LogRow(width, true),
+		DetailBar(width),
 		CommandBox(width, true),
 		Footer(width),
+		Notification(width),
 		Modal(width),
 		SettingsPanel(width),
+		StatusPanel(width),
 		Suggestion(width),
 	}
 	for index, style := range styles {

@@ -26,6 +26,7 @@ type Snapshot struct {
 	Latency    time.Duration
 	LatencyErr error
 	QueryTotal uint64
+	Stats      dns.Stats
 	Settings   storage.Settings
 	DNSState   State
 }
@@ -85,7 +86,7 @@ type Controller struct {
 	shutdown   bool
 	latency    time.Duration
 	latencyErr error
-	queryBase  uint64
+	statsBase  dns.Stats
 
 	events        chan dns.QueryEvent
 	errors        chan error
@@ -158,9 +159,9 @@ func (controller *Controller) Snapshot() Snapshot {
 	controller.mu.RLock()
 	defer controller.mu.RUnlock()
 
-	total := controller.queryBase
+	stats := controller.statsBase
 	if controller.proxy != nil {
-		total += controller.proxy.Stats().Received
+		stats = addStats(stats, controller.proxy.Stats())
 	}
 	state := StateOriginal
 	if controller.manager != nil {
@@ -175,7 +176,8 @@ func (controller *Controller) Snapshot() Snapshot {
 		Adapter:    controller.adapter,
 		Latency:    controller.latency,
 		LatencyErr: controller.latencyErr,
-		QueryTotal: total,
+		QueryTotal: stats.Received,
+		Stats:      stats,
 		Settings:   controller.settings,
 		DNSState:   state,
 	}
@@ -479,9 +481,9 @@ func (controller *Controller) ApplySettings(ctx context.Context, next storage.Se
 				return fmt.Errorf("save settings: %w", err)
 			}
 		}
-		oldCount := current.Stats().Received
 		current.Stop()
-		controller.installProxy(candidate, next, oldCount, false)
+		oldStats := current.Stats()
+		controller.installProxy(candidate, next, oldStats, false)
 		return nil
 	}
 
@@ -499,14 +501,14 @@ func (controller *Controller) ApplySettings(ctx context.Context, next storage.Se
 				return fmt.Errorf("save settings: %w", err)
 			}
 		}
-		oldCount := current.Stats().Received
 		current.Stop()
-		controller.installProxy(candidate, next, oldCount, false)
+		oldStats := current.Stats()
+		controller.installProxy(candidate, next, oldStats, false)
 		return nil
 	}
 
-	oldCount := current.Stats().Received
 	current.Stop()
+	oldStats := current.Stats()
 	if err := candidate.Prepare(ctx); err != nil {
 		return controller.rollbackSettings(ctx, current, previous, fmt.Errorf("prepare new DoH endpoint: %w", err), connected)
 	}
@@ -518,7 +520,7 @@ func (controller *Controller) ApplySettings(ctx context.Context, next storage.Se
 			if controller.manager.State() != StateOriginal {
 				// The OS may already use loopback. Keep this working candidate
 				// alive and accurately expose the uncertain connected state.
-				controller.installProxy(candidate, next, oldCount, true)
+				controller.installProxy(candidate, next, oldStats, true)
 				return fmt.Errorf("redirect system DNS after applying settings; new proxy kept active: %w", err)
 			}
 			candidate.Stop()
@@ -526,7 +528,7 @@ func (controller *Controller) ApplySettings(ctx context.Context, next storage.Se
 		}
 	}
 
-	controller.installProxy(candidate, next, oldCount, connected)
+	controller.installProxy(candidate, next, oldStats, connected)
 	if controller.store != nil {
 		if err := controller.store.Save(next); err != nil {
 			return fmt.Errorf("settings applied but could not be saved: %w", err)
@@ -578,14 +580,14 @@ func (controller *Controller) rollbackSettings(
 	return cause
 }
 
-func (controller *Controller) installProxy(next proxy, nextSettings storage.Settings, oldCount uint64, connected bool) {
+func (controller *Controller) installProxy(next proxy, nextSettings storage.Settings, oldStats dns.Stats, connected bool) {
 	controller.mu.Lock()
 	if controller.relayCancel != nil {
 		controller.relayCancel()
 	}
 	controller.proxy = next
 	controller.settings = nextSettings
-	controller.queryBase += oldCount
+	controller.statsBase = addStats(controller.statsBase, oldStats)
 	controller.connected = connected
 	controller.latency = 0
 	controller.latencyErr = nil
@@ -597,7 +599,7 @@ func (controller *Controller) startRelayLocked(source proxy) {
 	ctx, cancel := context.WithCancel(context.Background())
 	controller.relayCancel = cancel
 	controller.relayWG.Add(2)
-	eventBase := controller.queryBase
+	eventBase := controller.statsBase.Received
 	go func(events <-chan dns.QueryEvent) {
 		defer controller.relayWG.Done()
 		for {
@@ -631,6 +633,15 @@ func (controller *Controller) startRelayLocked(source proxy) {
 			}
 		}
 	}(source.Errors())
+}
+
+func addStats(left, right dns.Stats) dns.Stats {
+	return dns.Stats{
+		Received:  left.Received + right.Received,
+		Succeeded: left.Succeeded + right.Succeeded,
+		Failed:    left.Failed + right.Failed,
+		Dropped:   left.Dropped + right.Dropped,
+	}
 }
 
 func (controller *Controller) recoverFatalListener(source proxy, listenerErr error) {

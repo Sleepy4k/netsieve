@@ -12,6 +12,7 @@ import (
 	"netsieve/internal/storage"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 )
 
 func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
@@ -32,13 +33,18 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	case TerminateMsg:
 		if model.busy || model.checking {
 			model.pendingTerminate = true
-			model.status = "Finishing the current operation before terminating safely…"
+			model.status = "Finishing the current operation before terminating safely..."
 			return model, nil
 		}
 		return model, model.startShutdown(true, "Terminating safely")
 
 	case queryMsg:
-		model.upsertQuery(dns.QueryEvent(message))
+		event := dns.QueryEvent(message)
+		if event.ID <= model.eventBaseline {
+			model.snapshot = model.controller.Snapshot()
+			return model, waitForQuery(model.controller.Events())
+		}
+		model.upsertQuery(event)
 		model.snapshot = model.controller.Snapshot()
 		return model, waitForQuery(model.controller.Events())
 
@@ -140,7 +146,7 @@ func (model *Model) handleOperationDone(message operationDoneMsg) (tea.Model, te
 func (model *Model) handleKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if model.mode == modeHome && key.String() == "q" && model.busy {
 		model.pendingTerminate = true
-		model.status = "Finishing the current operation before quitting safely…"
+		model.status = "Finishing the current operation before quitting safely..."
 		return model, nil
 	}
 	if model.mode == modeHome && key.String() == "q" && model.checking {
@@ -156,6 +162,8 @@ func (model *Model) handleKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return model.handleCommandKey(key)
 	case modeSettings:
 		return model.handleSettingsKey(key)
+	case modeStatus:
+		return model.handleStatusKey(key)
 	default:
 		return model.handleHomeKey(key)
 	}
@@ -169,9 +177,7 @@ func (model *Model) handleHomeKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "q":
 		return model, model.startShutdown(true, "Quitting safely")
 	case "/":
-		model.mode = modeCommand
-		model.command = newTextBuffer("/")
-		model.err = nil
+		model.focusCommand(modeHome)
 	case "up", "k":
 		model.scroll(-1)
 	case "down", "j":
@@ -207,7 +213,7 @@ func (model *Model) handleConfirmKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (model *Model) handleCommandKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch key.Type {
 	case tea.KeyEsc:
-		model.mode = modeHome
+		model.mode = model.commandReturn
 		model.command = textBuffer{}
 		return model, nil
 	case tea.KeyEnter:
@@ -216,7 +222,7 @@ func (model *Model) handleCommandKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return model, nil
 		}
 		command := model.command.String()
-		model.mode = modeHome
+		model.mode = model.commandReturn
 		model.command = textBuffer{}
 		return model.executeCommand(command)
 	case tea.KeyBackspace:
@@ -224,6 +230,7 @@ func (model *Model) handleCommandKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 		model.suggestion = 0
 	case tea.KeyDelete:
 		model.command.delete()
+		model.suggestion = 0
 	case tea.KeyLeft:
 		model.command.move(-1)
 	case tea.KeyRight:
@@ -247,6 +254,65 @@ func (model *Model) handleCommandKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 		model.moveSuggestion(1)
 	}
 	return model, nil
+}
+
+func (model *Model) handleStatusKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch key.String() {
+	case "q":
+		return model, model.startShutdown(true, "Quitting safely")
+	case "/":
+		model.focusCommand(modeStatus)
+	case "esc":
+		model.mode = modeHome
+	case "up", "k":
+		model.scrollStatus(-1)
+	case "down", "j":
+		model.scrollStatus(1)
+	case "pgup":
+		model.scrollStatus(-model.logViewportHeight())
+	case "pgdown":
+		model.scrollStatus(model.logViewportHeight())
+	case "home", "g":
+		model.statusScroll = 0
+	case "end", "G":
+		model.statusScroll = model.statusScrollMaximum()
+	case "?":
+		model.helpOpen = !model.helpOpen
+	}
+	return model, nil
+}
+
+func (model *Model) focusCommand(returnTo mode) {
+	model.commandReturn = returnTo
+	if returnTo == modeStatus {
+		model.statusScroll = 0
+	}
+	model.mode = modeCommand
+	model.command = newTextBuffer("/")
+	model.suggestion = 0
+	model.err = nil
+}
+
+func (model *Model) scrollStatus(delta int) {
+	model.statusScroll += delta
+	if model.statusScroll < 0 {
+		model.statusScroll = 0
+	}
+	maximum := model.statusScrollMaximum()
+	if model.statusScroll > maximum {
+		model.statusScroll = maximum
+	}
+}
+
+func (model *Model) statusScrollMaximum() int {
+	width := model.contentWidth()
+	height := model.height
+	if height <= 0 {
+		height = 24
+	}
+	mainHeight := height - lipgloss.Height(model.header(width)) - lipgloss.Height(model.bottomView(width, 0))
+	visibleRows := maxInt(1, mainHeight-2)
+	return maxInt(0, len(model.statusLines(width))-visibleRows)
 }
 
 func (model *Model) commandMatches() []commandOption {
@@ -303,17 +369,16 @@ func (model *Model) executeCommand(raw string) (tea.Model, tea.Cmd) {
 		model.status = "Edit settings; Ctrl+S applies and saves, Esc cancels."
 		return model, nil
 	case "/clear":
-		model.logs = nil
-		model.selected = -1
-		model.followTail = true
-		model.status = "Temporary query log cleared."
+		model.resetPresentation()
 		return model, nil
 	case "/help":
 		model.helpOpen = !model.helpOpen
 		return model, nil
 	case "/status":
 		model.snapshot = model.controller.Snapshot()
-		model.status = statusSummary(model.snapshot.Connected, model.snapshot.QueryTotal)
+		model.mode = modeStatus
+		model.statusScroll = 0
+		model.status = "Live usage report refreshed."
 		return model, nil
 	case "/quit":
 		return model, model.startShutdown(true, "Quitting safely")
@@ -324,6 +389,26 @@ func (model *Model) executeCommand(raw string) (tea.Model, tea.Cmd) {
 		model.status = "Use /help to see available commands."
 		return model, nil
 	}
+}
+
+func (model *Model) resetPresentation() {
+	model.snapshot = model.controller.Snapshot()
+	model.logs = nil
+	model.selected = -1
+	model.followTail = true
+	model.mode = modeHome
+	model.returnMode = modeHome
+	model.commandReturn = modeHome
+	model.command = textBuffer{}
+	model.suggestion = 0
+	model.settings = settingsForm{}
+	model.helpOpen = false
+	model.statusScroll = 0
+	model.status = ""
+	model.err = nil
+	model.statsBaseline = model.snapshot.Stats
+	model.eventBaseline = model.snapshot.QueryTotal
+	model.usage = newUsageSummary(time.Now())
 }
 
 func (model *Model) handleSettingsKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -416,6 +501,10 @@ func (model *Model) startShutdown(quit bool, label string) tea.Cmd {
 }
 
 func (model *Model) upsertQuery(event dns.QueryEvent) {
+	if event.ID <= model.eventBaseline {
+		return
+	}
+	model.usage.record(event)
 	for index := len(model.logs) - 1; index >= 0; index-- {
 		if model.logs[index].ID == event.ID {
 			model.logs[index] = event
@@ -425,7 +514,11 @@ func (model *Model) upsertQuery(event dns.QueryEvent) {
 	model.logs = append(model.logs, event)
 	if len(model.logs) > config.MaxLogEntries {
 		drop := len(model.logs) - config.MaxLogEntries
+		removed := model.logs[:drop]
 		model.logs = append([]dns.QueryEvent(nil), model.logs[drop:]...)
+		for _, removedEvent := range removed {
+			delete(model.usage.finished, removedEvent.ID)
+		}
 		if model.selected >= 0 {
 			model.selected -= drop
 		}
@@ -474,10 +567,9 @@ func title(value string) string {
 	return string(runes)
 }
 
-func statusSummary(connected bool, queries uint64) string {
-	state := "disconnected"
-	if connected {
-		state = "connected"
+func (model *Model) contentWidth() int {
+	if model.width > 0 {
+		return model.width
 	}
-	return fmt.Sprintf("Netsieve is %s; %d queries received this run.", state, queries)
+	return 80
 }

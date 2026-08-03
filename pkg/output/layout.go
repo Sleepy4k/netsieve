@@ -3,40 +3,37 @@ package output
 import "github.com/charmbracelet/lipgloss"
 
 const (
-	compactHeaderWidth = 64
-	minimumLogoWidth   = 14
+	stackedHeaderWidth = 34
 	headerGap          = 2
 )
 
-// SplitHeader calculates the logo and information widths inside a header.
-// Wide terminals reserve roughly one quarter for the logo; compact terminals
-// stack the sections and therefore return the full width for both.
-func SplitHeader(width int) (logoWidth, infoWidth int) {
+// HeaderColumns sizes the logo from its content instead of reserving a fixed
+// fraction of the terminal. The information panel receives every remaining
+// column and is aligned to the right edge.
+func HeaderColumns(width int, logoContent string) (logoWidth, infoWidth int, stacked bool) {
 	width = nonNegative(width)
-	if width < compactHeaderWidth {
-		return width, width
+	if width < stackedHeaderWidth {
+		return width, width, true
 	}
-	logoWidth = width / 4
-	if logoWidth < minimumLogoWidth {
-		logoWidth = minimumLogoWidth
+	logoWidth = nonNegative(lipgloss.Width(logoContent))
+	if logoWidth > width {
+		logoWidth = width
 	}
-	infoWidth = width - logoWidth - headerGap
-	if infoWidth < 0 {
-		infoWidth = 0
-	}
-	return logoWidth, infoWidth
+	infoWidth = nonNegative(width - logoWidth - headerGap)
+	return logoWidth, infoWidth, false
 }
 
 // RenderHeader joins logo and information content horizontally on wide
 // terminals and vertically on compact terminals.
 func RenderHeader(width int, logoContent, infoContent string) string {
 	contentWidth := innerWidth(HeaderCardStyle, width)
-	logoWidth, infoWidth := SplitHeader(contentWidth)
+	logoWidth, infoWidth, stacked := HeaderColumns(contentWidth, logoContent)
 	logo := Logo(logoWidth).Render(logoContent)
-	info := InfoPanel(infoWidth).Render(infoContent)
+	info := InfoPanel(infoWidth).Align(lipgloss.Right).Render(infoContent)
 
 	var content string
-	if contentWidth < compactHeaderWidth {
+	if stacked {
+		info = InfoPanel(infoWidth).Align(lipgloss.Left).Render(infoContent)
 		content = lipgloss.JoinVertical(lipgloss.Left, logo, info)
 	} else {
 		content = lipgloss.JoinHorizontal(lipgloss.Top, logo, "  ", info)

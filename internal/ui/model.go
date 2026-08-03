@@ -3,6 +3,7 @@ package ui
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"netsieve/internal/config"
@@ -37,6 +38,7 @@ const (
 	modeHome mode = iota
 	modeCommand
 	modeSettings
+	modeStatus
 	modeConfirmExit
 )
 
@@ -102,8 +104,8 @@ var commandOptions = []commandOption{
 	{name: "/disconnect", description: "Stop proxy and restore default DNS"},
 	{name: "/settings", description: "Edit persistent endpoint and latency settings"},
 	{name: "/refresh", description: "Measure the configured API endpoint now"},
-	{name: "/status", description: "Refresh controller status"},
-	{name: "/clear", description: "Clear the in-memory query log"},
+	{name: "/status", description: "Open live usage charts and runtime details"},
+	{name: "/clear", description: "Reset logs, reports, messages, and usage totals"},
 	{name: "/help", description: "Show command reference"},
 	{name: "/quit", description: "Restore DNS and exit immediately"},
 }
@@ -118,25 +120,116 @@ func newSettingsForm(value storage.Settings) settingsForm {
 	}}
 }
 
+type usageSummary struct {
+	startedAt     time.Time
+	queries       uint64
+	passed        uint64
+	blocked       uint64
+	failed        uint64
+	dropped       uint64
+	requestBytes  uint64
+	responseBytes uint64
+	latencyTotal  time.Duration
+	latencyCount  uint64
+	byType        map[string]uint64
+	byDomain      map[string]uint64
+	byClient      map[string]uint64
+	pending       map[uint64]dns.QueryEvent
+	finished      map[uint64]struct{}
+}
+
+func newUsageSummary(startedAt time.Time) usageSummary {
+	return usageSummary{
+		startedAt: startedAt,
+		byType:    make(map[string]uint64),
+		byDomain:  make(map[string]uint64),
+		byClient:  make(map[string]uint64),
+		pending:   make(map[uint64]dns.QueryEvent),
+		finished:  make(map[uint64]struct{}),
+	}
+}
+
+func (usage *usageSummary) record(event dns.QueryEvent) {
+	if _, finished := usage.finished[event.ID]; finished {
+		return
+	}
+	if event.Status == dns.QueryPending {
+		if _, exists := usage.pending[event.ID]; exists {
+			usage.pending[event.ID] = event
+			return
+		}
+		usage.addQuery(event)
+		usage.pending[event.ID] = event
+		return
+	}
+
+	if _, exists := usage.pending[event.ID]; exists {
+		delete(usage.pending, event.ID)
+	} else {
+		// Completion events can still arrive when their pending event was skipped
+		// by the nonblocking event stream. Count them as complete queries.
+		usage.addQuery(event)
+	}
+	usage.finished[event.ID] = struct{}{}
+
+	usage.responseBytes += uint64(maxInt(0, event.ResponseSize))
+	if event.Duration > 0 {
+		usage.latencyTotal += event.Duration
+		usage.latencyCount++
+	}
+	switch queryStatusLabel(event) {
+	case "PASSED":
+		usage.passed++
+	case "BLOCKED":
+		usage.blocked++
+	case "DROPPED":
+		usage.dropped++
+	case "ERROR":
+		usage.failed++
+	}
+}
+
+func (usage *usageSummary) addQuery(event dns.QueryEvent) {
+	usage.queries++
+	usage.requestBytes += uint64(maxInt(0, event.RequestSize))
+	queryType := strings.ToUpper(strings.TrimSpace(event.Type))
+	if queryType == "" {
+		queryType = "UNKNOWN"
+	}
+	domain := strings.TrimSpace(event.Domain)
+	if domain == "" {
+		domain = "<unknown>"
+	}
+	client := strings.TrimSpace(event.Client)
+	if client == "" {
+		client = "<unknown>"
+	}
+	usage.byType[queryType]++
+	usage.byDomain[domain]++
+	usage.byClient[client]++
+}
+
 // Model is the complete terminal state. Query logs intentionally live only in
 // this process and are never persisted.
 type Model struct {
 	controller Controller
 	snapshot   proxy.Snapshot
 
-	width      int
-	height     int
-	mode       mode
-	returnMode mode
+	width         int
+	height        int
+	mode          mode
+	returnMode    mode
+	commandReturn mode
 
 	logs       []dns.QueryEvent
 	selected   int
 	followTail bool
 
-	command    textBuffer
-	suggestion int
-	settings   settingsForm
-	helpOpen   bool
+	command      textBuffer
+	suggestion   int
+	settings     settingsForm
+	helpOpen     bool
+	statusScroll int
 
 	busy             bool
 	checking         bool
@@ -147,11 +240,15 @@ type Model struct {
 	pendingTerminate bool
 
 	latencyGeneration uint64
+	statsBaseline     dns.Stats
+	eventBaseline     uint64
+	usage             usageSummary
 }
 
 // NewModel returns a model ready for tea.NewProgram.
 func NewModel(controller Controller) *Model {
 	snapshot := controller.Snapshot()
+	now := time.Now()
 	return &Model{
 		controller:        controller,
 		snapshot:          snapshot,
@@ -160,6 +257,7 @@ func NewModel(controller Controller) *Model {
 		followTail:        true,
 		status:            "Ready. Type / to open the command input.",
 		latencyGeneration: 1,
+		usage:             newUsageSummary(now),
 	}
 }
 

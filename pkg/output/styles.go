@@ -58,6 +58,13 @@ var (
 			Foreground(colorText).
 			Padding(0, 1)
 
+	DetailBarStyle = lipgloss.NewStyle().
+			Foreground(colorMuted).
+			BorderBottom(true).
+			BorderStyle(lipgloss.NormalBorder()).
+			BorderForeground(colorBorder).
+			Padding(0, 1)
+
 	SelectedLogRowStyle = LogRowStyle.Copy().
 				Bold(true).
 				Foreground(lipgloss.Color("#FFFFFF")).
@@ -76,6 +83,11 @@ var (
 	FooterStyle = lipgloss.NewStyle().
 			Foreground(colorMuted).
 			Padding(0, 1)
+
+	NotificationStyle = lipgloss.NewStyle().
+				Foreground(colorMuted).
+				Align(lipgloss.Right).
+				Padding(0, 1)
 
 	HelpStyle = lipgloss.NewStyle().
 			Foreground(colorMuted).
@@ -150,6 +162,11 @@ func LogRow(width int, selected bool) lipgloss.Style {
 	return outerWidth(LogRowStyle, width)
 }
 
+// DetailBar returns the full-width runtime detail strip above the live rows.
+func DetailBar(width int) lipgloss.Style {
+	return outerWidth(DetailBarStyle, width)
+}
+
 // CommandBox returns a full-width command input style. A focused command box
 // uses the primary accent to make input mode apparent.
 func CommandBox(width int, focused bool) lipgloss.Style {
@@ -165,6 +182,12 @@ func Footer(width int) lipgloss.Style {
 	return outerWidth(FooterStyle, width)
 }
 
+// Notification returns the right-aligned line immediately above the command
+// input.
+func Notification(width int) lipgloss.Style {
+	return outerWidth(NotificationStyle, width)
+}
+
 // Modal returns a centered modal style bounded by the available width.
 func Modal(width int) lipgloss.Style {
 	return outerWidth(ModalStyle, width).Align(lipgloss.Left)
@@ -172,6 +195,11 @@ func Modal(width int) lipgloss.Style {
 
 // SettingsPanel returns a responsive style for the settings form.
 func SettingsPanel(width int) lipgloss.Style {
+	return outerWidth(SettingsStyle, width)
+}
+
+// StatusPanel returns the full-width report container used by /status.
+func StatusPanel(width int) lipgloss.Style {
 	return outerWidth(SettingsStyle, width)
 }
 

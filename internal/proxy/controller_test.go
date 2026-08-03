@@ -172,6 +172,34 @@ func TestApplySettingsWhileDisconnectedDoesNotStartListener(t *testing.T) {
 	}
 }
 
+func TestSnapshotPreservesAllStatsAcrossProxyReplacement(t *testing.T) {
+	initial := storage.Default()
+	oldProxy := newFakeProxy(initial.DoHURL)
+	oldProxy.stats = dns.Stats{Received: 7, Succeeded: 5, Failed: 1, Dropped: 1}
+	newProxy := newFakeProxy("https://resolver.example/dns-query")
+	newProxy.stats = dns.Stats{Received: 3, Succeeded: 2, Failed: 1}
+	manager := &fakeManager{state: StateOriginal}
+	controller := newController(initial, nil, "127.0.0.1:53", "eth0",
+		func(endpoint, _, _, _ string) proxy {
+			if endpoint == initial.DoHURL {
+				return oldProxy
+			}
+			return newProxy
+		}, manager)
+	t.Cleanup(func() { _ = controller.Shutdown(context.Background()) })
+
+	next := initial
+	next.DoHURL = "https://resolver.example/dns-query"
+	if err := controller.ApplySettings(context.Background(), next); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := controller.Snapshot()
+	want := dns.Stats{Received: 10, Succeeded: 7, Failed: 2, Dropped: 1}
+	if snapshot.Stats != want || snapshot.QueryTotal != want.Received {
+		t.Fatalf("snapshot stats = %+v total=%d, want %+v", snapshot.Stats, snapshot.QueryTotal, want)
+	}
+}
+
 func TestFatalListenerRestoresSystemDNS(t *testing.T) {
 	initial := storage.Default()
 	activeProxy := newFakeProxy(initial.DoHURL)
