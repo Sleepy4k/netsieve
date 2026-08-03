@@ -145,8 +145,3 @@ pkg/version/         build metadata
 pkg/platform/        OS, shell, path, and adapter helpers
 pkg/output/          shared terminal styles and responsive layout helpers
 ```
-
-`pkg/` intentionally contains only `version`, `platform`, and `output`.
-
-The UI tokens are documented in [`color-pallete.md`](./color-pallete.md):
-Crail `#C15F3C`, Cloudy `#B1ADA1`, Pampas `#F4F3EE`, and White `#FFFFFF`.
