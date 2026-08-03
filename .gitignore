@@ -1,3 +1,5 @@
 /netsieve
+/main
 /build/
 /.cache/
+.env
