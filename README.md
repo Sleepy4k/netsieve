@@ -101,6 +101,7 @@ Windows  netsh
 ```text
 j/k or arrows       scroll the live query log
 /                   focus the slash command bar
+Up / Down           select and scroll command suggestions
 Tab / Enter         complete the highlighted command suggestion
 q                   initiate immediate safe shutdown
 Ctrl+C              open “Are you sure you want to exit? (y/N)”
@@ -110,9 +111,19 @@ Available slash commands include `/connect`, `/disconnect`, `/settings`,
 `/refresh`, `/status`, `/clear`, `/help`, and `/quit`. `/quit` performs the
 same safe shutdown without opening the confirmation modal.
 
-The header shows the endpoint, current latency, query total, and Active/Idle/
-Disconnected state. The main table displays timestamp, query type, domain,
-action status, and latency. Query data is never persisted.
+On wide terminals the header uses the full NetSieve ASCII logo; narrower
+terminals switch to the compact `NS` logo. Runtime information is placed at the
+right edge without reserving a fixed fraction of the screen. The main table and
+its columns consume the available terminal width and add client and request /
+response-size details when space permits. Adapter, listener, DNS-route, health,
+and interval details are shown above the live rows. Notifications are rendered
+immediately above the bottom-pinned command input.
+
+`/status` opens a scrollable report with runtime details, controller totals,
+traffic and latency summaries, query-type and outcome charts, top domains, and
+top clients. `/clear` returns to the live log and resets logs, report totals,
+messages, forms, help/status pages, and the visible query counter. It does not
+disconnect the proxy or overwrite saved settings. Query data is never persisted.
 
 ## Layout
 
