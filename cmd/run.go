@@ -59,17 +59,19 @@ func Run(args []string, stdout, stderr io.Writer) (runErr error) {
 		return err
 	}
 
-	if err := config.LoadDotEnv(); err != nil {
+	dotEnv, err := config.ReadDotEnv()
+	if err != nil {
 		return err
 	}
+	lookupEnvironment := layeredEnvironment(os.LookupEnv, dotEnv)
 	recoveryCtx, recoveryCancel := context.WithTimeout(context.Background(), config.ShutdownTimeout)
 	err = proxy.RecoverPending(recoveryCtx)
 	recoveryCancel()
 	if err != nil {
 		return fmt.Errorf("recover previous network configuration: %w", err)
 	}
-	options = applyEnvironmentOptions(options)
-	resolved, store, err := resolveSettings(options)
+	options = applyEnvironmentOptionsWithLookup(options, lookupEnvironment)
+	resolved, store, err := resolveSettingsWithLookup(options, lookupEnvironment)
 	if err != nil {
 		return err
 	}
@@ -181,12 +183,19 @@ func parseOptions(args []string, stderr io.Writer) (options, error) {
 }
 
 func resolveSettings(options options) (storage.Settings, *storage.Store, error) {
+	return resolveSettingsWithLookup(options, os.LookupEnv)
+}
+
+func resolveSettingsWithLookup(
+	options options,
+	lookup func(string) (string, bool),
+) (storage.Settings, *storage.Store, error) {
 	var store *storage.Store
 	var err error
 	if options.settingsSet {
 		store = storage.NewStore(options.settingsPath)
 	} else {
-		store, err = storage.DefaultStore()
+		store, err = storage.DefaultStoreWithLookup(lookup)
 		if err != nil {
 			return storage.Settings{}, nil, err
 		}
@@ -196,7 +205,7 @@ func resolveSettings(options options) (storage.Settings, *storage.Store, error) 
 	if err != nil {
 		return storage.Settings{}, nil, err
 	}
-	resolved, err = storage.ApplyEnvironment(resolved)
+	resolved, err = storage.ApplyEnvironmentWithLookup(resolved, lookup)
 	if err != nil {
 		return storage.Settings{}, nil, err
 	}
@@ -221,14 +230,43 @@ func resolveSettings(options options) (storage.Settings, *storage.Store, error) 
 }
 
 func applyEnvironmentOptions(options options) options {
+	return applyEnvironmentOptionsWithLookup(options, os.LookupEnv)
+}
+
+func applyEnvironmentOptionsWithLookup(
+	options options,
+	lookup func(string) (string, bool),
+) options {
 	if options.listenSet {
 		return options
 	}
-	options.listenAddr = strings.TrimSpace(config.EnvString(
-		"NETSIEVE_LISTEN_ADDR", config.DefaultListenAddr,
-	))
+	if lookup == nil {
+		lookup = func(string) (string, bool) { return "", false }
+	}
+	value, configured := lookup(config.EnvListenAddr)
+	if configured {
+		options.listenAddr = strings.TrimSpace(value)
+	} else {
+		options.listenAddr = config.DefaultListenAddr
+	}
 	if options.listenAddr == "" {
 		options.listenAddr = config.DefaultListenAddr
 	}
 	return options
+}
+
+func layeredEnvironment(
+	primary func(string) (string, bool),
+	fallback map[string]string,
+) func(string) (string, bool) {
+	if primary == nil {
+		primary = func(string) (string, bool) { return "", false }
+	}
+	return func(key string) (string, bool) {
+		if value, ok := primary(key); ok {
+			return value, true
+		}
+		value, ok := fallback[key]
+		return value, ok
+	}
 }

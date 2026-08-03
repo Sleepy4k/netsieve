@@ -56,3 +56,25 @@ func TestRenderHeaderUsesResponsiveLayout(t *testing.T) {
 		t.Fatal("compact header omitted content")
 	}
 }
+
+func TestGridColumnsFillWidthWithConsistentGaps(t *testing.T) {
+	columns := GridColumns(101, 3)
+	if len(columns) != 3 {
+		t.Fatalf("GridColumns count = %d", len(columns))
+	}
+	total := GridColumnGap * (len(columns) - 1)
+	for _, width := range columns {
+		total += width
+	}
+	if total != 101 {
+		t.Fatalf("grid width = %d, want 101; columns = %v", total, columns)
+	}
+	if columns[0]-columns[len(columns)-1] > 1 {
+		t.Fatalf("grid columns are uneven: %v", columns)
+	}
+
+	responsive := ResponsiveGridColumns(70, 24, 3)
+	if len(responsive) != 2 {
+		t.Fatalf("responsive column count = %d, want 2: %v", len(responsive), responsive)
+	}
+}

@@ -1,15 +1,23 @@
 package output
 
-import "github.com/charmbracelet/lipgloss"
+import (
+	"strings"
+
+	"github.com/charmbracelet/lipgloss"
+)
 
 const (
 	stackedHeaderWidth = 34
-	headerGap          = 2
+
+	// GridColumnGap is the shared horizontal rhythm for tabular and
+	// information-dense UI. Keeping it in one place prevents individual views
+	// from drifting into arbitrary one-, two-, and three-space separators.
+	GridColumnGap = 2
 )
 
 // HeaderColumns sizes the logo from its content instead of reserving a fixed
 // fraction of the terminal. The information panel receives every remaining
-// column and is aligned to the right edge.
+// column and begins immediately after the logo.
 func HeaderColumns(width int, logoContent string) (logoWidth, infoWidth int, stacked bool) {
 	width = nonNegative(width)
 	if width < stackedHeaderWidth {
@@ -19,26 +27,74 @@ func HeaderColumns(width int, logoContent string) (logoWidth, infoWidth int, sta
 	if logoWidth > width {
 		logoWidth = width
 	}
-	infoWidth = nonNegative(width - logoWidth - headerGap)
+	infoWidth = nonNegative(width - logoWidth - GridColumnGap)
 	return logoWidth, infoWidth, false
 }
 
 // RenderHeader joins logo and information content horizontally on wide
 // terminals and vertically on compact terminals.
 func RenderHeader(width int, logoContent, infoContent string) string {
-	contentWidth := innerWidth(HeaderCardStyle, width)
+	contentWidth := ContentWidth(HeaderCardStyle, width)
 	logoWidth, infoWidth, stacked := HeaderColumns(contentWidth, logoContent)
 	logo := Logo(logoWidth).Render(logoContent)
-	info := InfoPanel(infoWidth).Align(lipgloss.Right).Render(infoContent)
+	info := InfoPanel(infoWidth).Align(lipgloss.Left).Render(infoContent)
 
 	var content string
 	if stacked {
-		info = InfoPanel(infoWidth).Align(lipgloss.Left).Render(infoContent)
 		content = lipgloss.JoinVertical(lipgloss.Left, logo, info)
 	} else {
-		content = lipgloss.JoinHorizontal(lipgloss.Top, logo, "  ", info)
+		content = lipgloss.JoinHorizontal(lipgloss.Top, logo, GridSeparator(), info)
 	}
 	return HeaderCard(width).Render(content)
+}
+
+// GridSeparator returns the shared gap between adjacent text-grid columns.
+func GridSeparator() string {
+	return strings.Repeat(" ", GridColumnGap)
+}
+
+// GridColumns distributes width evenly across count columns while reserving
+// the shared gap between them. Any remainder is assigned from left to right so
+// every rendered row has the same total width.
+func GridColumns(width, count int) []int {
+	if count <= 0 {
+		return nil
+	}
+	width = nonNegative(width)
+	available := nonNegative(width - GridColumnGap*(count-1))
+	base := available / count
+	remainder := available % count
+	columns := make([]int, count)
+	for index := range columns {
+		columns[index] = base
+		if index < remainder {
+			columns[index]++
+		}
+	}
+	return columns
+}
+
+// ResponsiveGridColumns returns the largest equal-column grid whose cells
+// meet minColumnWidth, up to maxColumns. It always returns at least one column.
+func ResponsiveGridColumns(width, minColumnWidth, maxColumns int) []int {
+	if maxColumns < 1 {
+		maxColumns = 1
+	}
+	if minColumnWidth < 1 {
+		minColumnWidth = 1
+	}
+	for count := maxColumns; count > 1; count-- {
+		columns := GridColumns(width, count)
+		if len(columns) > 0 && columns[len(columns)-1] >= minColumnWidth {
+			return columns
+		}
+	}
+	return GridColumns(width, 1)
+}
+
+// JoinGridColumns joins already-sized cells with the shared grid gap.
+func JoinGridColumns(columns ...string) string {
+	return strings.Join(columns, GridSeparator())
 }
 
 func outerWidth(style lipgloss.Style, width int) lipgloss.Style {
@@ -48,7 +104,9 @@ func outerWidth(style lipgloss.Style, width int) lipgloss.Style {
 	return style.Copy().Width(available)
 }
 
-func innerWidth(style lipgloss.Style, width int) int {
+// ContentWidth returns the usable text width inside a style's padding and
+// border for a requested outer width.
+func ContentWidth(style lipgloss.Style, width int) int {
 	return nonNegative(width - style.GetHorizontalFrameSize())
 }
 

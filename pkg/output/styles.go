@@ -34,6 +34,10 @@ var (
 			Bold(true).
 			Foreground(colorText)
 
+	SectionTitleStyle = lipgloss.NewStyle().
+				Bold(true).
+				Foreground(colorPrimary)
+
 	ConnectedBadgeStyle = lipgloss.NewStyle().
 				Bold(true).
 				Foreground(lipgloss.Color("#FFFFFF")).
@@ -86,7 +90,7 @@ var (
 
 	NotificationStyle = lipgloss.NewStyle().
 				Foreground(colorMuted).
-				Align(lipgloss.Right).
+				Align(lipgloss.Left).
 				Padding(0, 1)
 
 	HelpStyle = lipgloss.NewStyle().

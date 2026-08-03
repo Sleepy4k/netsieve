@@ -10,33 +10,45 @@ import (
 	"strings"
 )
 
-// LoadDotEnv loads a .env file without replacing variables already present in
-// the process environment. With no path it optionally loads .env from the
-// current working directory. A missing file is not an error.
-func LoadDotEnv(paths ...string) error {
+// ReadDotEnv reads a .env file into a standalone value map. With no path it
+// optionally reads .env from the current working directory. A missing file is
+// not an error and returns an empty map.
+func ReadDotEnv(paths ...string) (map[string]string, error) {
 	path := ".env"
 	if len(paths) > 1 {
-		return errors.New("LoadDotEnv accepts at most one path")
+		return nil, errors.New("ReadDotEnv accepts at most one path")
 	}
 	if len(paths) == 1 {
 		path = paths[0]
 	}
 	if strings.TrimSpace(path) == "" {
-		return errors.New("dotenv path is empty")
+		return nil, errors.New("dotenv path is empty")
 	}
 
 	file, err := os.Open(filepath.Clean(path))
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return map[string]string{}, nil
 	}
 	if err != nil {
-		return fmt.Errorf("open dotenv: %w", err)
+		return nil, fmt.Errorf("open dotenv: %w", err)
 	}
 	defer file.Close()
 
 	values, err := parseDotEnv(file)
 	if err != nil {
-		return fmt.Errorf("parse %s: %w", path, err)
+		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	return values, nil
+}
+
+// LoadDotEnv loads a .env file without replacing variables already present in
+// the process environment. It is retained for callers that intentionally want
+// dotenv values exported into the current process; application configuration
+// can use ReadDotEnv to keep source precedence explicit and side-effect free.
+func LoadDotEnv(paths ...string) error {
+	values, err := ReadDotEnv(paths...)
+	if err != nil {
+		return err
 	}
 	for key, value := range values {
 		if _, exists := os.LookupEnv(key); exists {

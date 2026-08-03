@@ -239,12 +239,18 @@ func (settings *Settings) UnmarshalJSON(data []byte) error {
 }
 
 // ApplyEnvironment overlays supported process environment variables onto a
-// base value. LoadDotEnv may be called first to include a local .env file.
+// base value.
 func ApplyEnvironment(base Settings) (Settings, error) {
-	return applyEnvironment(base, os.LookupEnv)
+	return ApplyEnvironmentWithLookup(base, os.LookupEnv)
 }
 
-func applyEnvironment(base Settings, lookup func(string) (string, bool)) (Settings, error) {
+// ApplyEnvironmentWithLookup overlays supported environment values onto a
+// base setting. The lookup function lets the application compose dotenv,
+// process, and test environments without mutating global process state.
+func ApplyEnvironmentWithLookup(base Settings, lookup func(string) (string, bool)) (Settings, error) {
+	if lookup == nil {
+		lookup = func(string) (string, bool) { return "", false }
+	}
 	result := base
 	if value, ok := lookup(EnvDoHURL); ok {
 		result.DoHURL = strings.TrimSpace(value)
@@ -258,6 +264,11 @@ func applyEnvironment(base Settings, lookup func(string) (string, bool)) (Settin
 	}
 	if value, ok := lookup(EnvLatencyDomain); ok {
 		result.LatencyCheckDomain = strings.TrimSpace(value)
+		// Keep the compatibility field synchronized even when the canonical
+		// value is the built-in default. Otherwise normalized() can mistake a
+		// dotenv override for an omitted canonical field and restore a saved
+		// legacy value.
+		result.HealthCheckDomain = result.LatencyCheckDomain
 	} else if value, ok := lookup(EnvHealthDomain); ok {
 		result.LatencyCheckDomain = strings.TrimSpace(value)
 		result.HealthCheckDomain = result.LatencyCheckDomain
@@ -284,7 +295,17 @@ func NewStore(path string) *Store {
 
 // DefaultStore creates a settings store at the current platform's default path.
 func DefaultStore() (*Store, error) {
-	if path, configured := os.LookupEnv(EnvSettingsPath); configured && strings.TrimSpace(path) != "" {
+	return DefaultStoreWithLookup(os.LookupEnv)
+}
+
+// DefaultStoreWithLookup creates a settings store using an injected
+// environment lookup. This keeps dotenv values effective for the settings
+// path while preserving process-environment precedence in the caller.
+func DefaultStoreWithLookup(lookup func(string) (string, bool)) (*Store, error) {
+	if lookup == nil {
+		lookup = func(string) (string, bool) { return "", false }
+	}
+	if path, configured := lookup(EnvSettingsPath); configured && strings.TrimSpace(path) != "" {
 		return NewStore(strings.TrimSpace(path)), nil
 	}
 	path, err := platform.SettingsPath()

@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"netsieve/internal/config"
 )
 
 func TestSettingsJSONUsesHumanReadableDuration(t *testing.T) {
@@ -117,12 +119,32 @@ func TestApplyEnvironment(t *testing.T) {
 		value, ok := values[key]
 		return value, ok
 	}
-	got, err := applyEnvironment(Default(), lookup)
+	got, err := ApplyEnvironmentWithLookup(Default(), lookup)
 	if err != nil {
 		t.Fatalf("applyEnvironment: %v", err)
 	}
 	if got.DoHURL != values[EnvDoHURL] || got.LatencyInterval != time.Minute || got.LatencyCheckDomain != values[EnvLatencyDomain] || got.LatencyCheckPath != values[EnvLatencyPath] {
 		t.Fatalf("applyEnvironment = %#v", got)
+	}
+}
+
+func TestEnvironmentDomainCanRestoreBuiltInDefault(t *testing.T) {
+	base := Default()
+	base.LatencyCheckDomain = "saved.example"
+	base.HealthCheckDomain = "saved.example"
+	lookup := func(key string) (string, bool) {
+		if key == EnvLatencyDomain {
+			return config.DefaultLatencyCheckDomain, true
+		}
+		return "", false
+	}
+
+	got, err := ApplyEnvironmentWithLookup(base, lookup)
+	if err != nil {
+		t.Fatalf("ApplyEnvironmentWithLookup: %v", err)
+	}
+	if got.LatencyCheckDomain != config.DefaultLatencyCheckDomain || got.HealthCheckDomain != config.DefaultLatencyCheckDomain {
+		t.Fatalf("environment domain did not override saved aliases: %#v", got)
 	}
 }
 

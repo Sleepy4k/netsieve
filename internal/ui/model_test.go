@@ -192,9 +192,9 @@ func TestViewAndScroll(t *testing.T) {
 		})
 	}
 	view := model.View()
-	for _, expected := range []string{"_____", "example.com", "Adapter: eth0", "Type / for commands"} {
+	for _, expected := range []string{"_____", "example.com", "Adapter:", "eth0", "Type / for commands"} {
 		if !strings.Contains(view, expected) {
-			t.Fatalf("view missing %q", expected)
+			t.Fatalf("view missing %q:\n%s", expected, view)
 		}
 	}
 	if got := strings.Count(view, "\n") + 1; got != model.height {
@@ -221,6 +221,19 @@ func TestResponsiveLogoSwitchesBetweenFullNameAndNS(t *testing.T) {
 	compact := model.View()
 	if !strings.Contains(compact, "_  _ ___") {
 		t.Fatalf("compact header did not use NS logo:\n%s", compact)
+	}
+}
+
+func TestHeaderInformationStartsBesideLogo(t *testing.T) {
+	model := NewModel(newFakeController())
+	model.width, model.height = 120, 30
+	line := strings.Split(model.header(model.width), "\n")[1]
+	endpointIndex := strings.Index(line, "Endpoint:")
+	if endpointIndex < 0 {
+		t.Fatalf("header omitted endpoint:\n%s", model.header(model.width))
+	}
+	if prefixWidth := lipgloss.Width(line[:endpointIndex]); prefixWidth >= model.width/2 {
+		t.Fatalf("endpoint starts at column %d; want it directly after the logo:\n%s", prefixWidth, model.header(model.width))
 	}
 }
 
@@ -290,10 +303,13 @@ func TestViewFillsResponsiveWindow(t *testing.T) {
 				ID: uint64(index + 1), Time: time.Now(), Domain: "responsive.example.com", Type: "AAAA", Status: dns.QuerySuccess,
 			})
 		}
-		for _, state := range []string{"home", "command", "status"} {
+		for _, state := range []string{"home", "command", "settings", "status"} {
 			switch state {
 			case "command":
 				model.focusCommand(modeHome)
+			case "settings":
+				model.mode = modeSettings
+				model.settings = newSettingsForm(model.snapshot.Settings)
 			case "status":
 				model.mode = modeStatus
 			}
@@ -329,7 +345,7 @@ func TestStatusReportIncludesChartsAndRuntimeDetails(t *testing.T) {
 	updated, _ := model.executeCommand("/status")
 	model = updated.(*Model)
 	view := model.View()
-	for _, expected := range []string{"NETSIEVE STATUS", "USAGE SINCE LAST CLEAR", "QUERY TYPES", "PASSED", "BLOCKED", "Adapter: eth0"} {
+	for _, expected := range []string{"NETSIEVE STATUS", "USAGE SINCE LAST CLEAR", "QUERY TYPES", "PASSED", "BLOCKED", "Adapter:", "eth0"} {
 		if !strings.Contains(view, expected) {
 			t.Fatalf("status view missing %q:\n%s", expected, view)
 		}

@@ -2,7 +2,6 @@
 package config
 
 import (
-	"os"
 	"time"
 )
 
@@ -11,6 +10,7 @@ const (
 	DefaultListenAddr         = "127.0.0.1:53"
 	DefaultLatencyCheckDomain = "hole.thebamfams.web.id"
 	DefaultLatencyCheckPath   = "/api/info/login"
+	EnvListenAddr             = "NETSIEVE_LISTEN_ADDR"
 
 	DefaultTimeout         = 4 * time.Second
 	HealthCheckTimeout     = 3 * time.Second
@@ -24,12 +24,3 @@ const (
 	MaxEventBuffer       = 256
 	MaxLogEntries        = 1000
 )
-
-// EnvString returns an environment string, or fallback when it is unset.
-func EnvString(key, fallback string) string {
-	value, ok := os.LookupEnv(key)
-	if !ok {
-		return fallback
-	}
-	return value
-}

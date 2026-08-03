@@ -31,6 +31,12 @@ const compactLogo = ` _  _ ___
 | .` + "`" + ` \__ \
 |_|\_|___/`
 
+type informationItem struct {
+	label       string
+	value       string
+	renderValue func(string) string
+}
+
 func (model *Model) View() string {
 	width := model.width
 	if width <= 0 {
@@ -80,7 +86,6 @@ func (model *Model) bottomView(width, suggestionLimit int) string {
 func (model *Model) header(width int) string {
 	snapshot := model.snapshot
 	state, connectedBadge := connectionState(snapshot)
-	status := output.StatusBadge(connectedBadge).Render(state)
 	latency := model.latencyLabel()
 	queries := model.displayedQueryTotal()
 
@@ -88,26 +93,32 @@ func (model *Model) header(width int) string {
 	if width >= fullLogoMinimumWidth {
 		logo = fullLogo
 	}
-	contentWidth := maxInt(1, width-4)
+	contentWidth := maxInt(1, output.ContentWidth(output.HeaderCardStyle, width))
 	_, infoWidth, _ := output.HeaderColumns(contentWidth, logo)
 	infoWidth = maxInt(1, infoWidth)
 
 	network := fmt.Sprintf("%s @ %s", valueOr(snapshot.Adapter, "unknown"), valueOr(snapshot.ListenAddr, "not bound"))
 	probe := snapshot.Settings.LatencyCheckDomain + snapshot.Settings.LatencyCheckPath
-	statusLine := "Status   : " + status + "  DNS " + snapshot.DNSState.String()
-	if lipgloss.Width(statusLine) > infoWidth {
-		statusLine = "Status   : " + status
+	lines := []string{
+		renderInformationCell(informationItem{label: "Endpoint", value: snapshot.Endpoint}, infoWidth, 10),
+		renderInformationCell(informationItem{label: "Network", value: network}, infoWidth, 10),
+		renderInformationCell(informationItem{label: "Probe", value: probe}, infoWidth, 10),
 	}
-	if lipgloss.Width(statusLine) > infoWidth {
-		statusLine = headerField("Status", state, infoWidth)
-	}
-	info := strings.Join([]string{
-		headerField("Endpoint", snapshot.Endpoint, infoWidth),
-		headerField("Network", network, infoWidth),
-		headerField("Probe", probe, infoWidth),
-		headerField("Latency", fmt.Sprintf("%s   Queries %d", latency, queries), infoWidth),
-		statusLine,
-	}, "\n")
+	lines = append(lines, renderInformationGrid([]informationItem{
+		{
+			label: "Status",
+			value: state,
+			renderValue: func(value string) string {
+				return output.StatusBadge(connectedBadge).Padding(0).Render(value)
+			},
+		},
+		{label: "Queries", value: fmt.Sprintf("%d", queries)},
+	}, infoWidth, 19, 2, 10)...)
+	lines = append(lines, renderInformationGrid([]informationItem{
+		{label: "Latency", value: latency},
+		{label: "DNS route", value: snapshot.DNSState.String()},
+	}, infoWidth, 19, 2, 10)...)
+	info := strings.Join(lines, "\n")
 	return output.RenderHeader(width, logo, info)
 }
 
@@ -154,16 +165,7 @@ func (model *Model) mainView(width, height int) string {
 		return fitBlock(model.settingsView(width), width, height)
 	}
 	if model.helpOpen {
-		return fitBlock(output.Modal(width).Render(
-			"Commands\n\n"+
-				"/connect      start the encrypted DNS proxy\n"+
-				"/disconnect   restore managed DNS\n"+
-				"/settings     edit and save preferences\n"+
-				"/refresh      check endpoint latency now\n"+
-				"/status       open usage charts and runtime details\n"+
-				"/clear        reset logs, reports, messages, and usage totals\n"+
-				"/quit         restore DNS and exit",
-		), width, height)
+		return fitBlock(model.helpModalView(width), width, height)
 	}
 	if displayMode == modeStatus {
 		return model.statusView(width, height)
@@ -190,15 +192,17 @@ func (model *Model) mainView(width, height int) string {
 
 func (model *Model) runtimeDetailView(width int) string {
 	snapshot := model.snapshot
-	details := []string{
-		"Adapter: " + valueOr(snapshot.Adapter, "unknown"),
-		"Listener: " + valueOr(snapshot.ListenAddr, "not bound"),
-		"DNS route: " + snapshot.DNSState.String(),
-		"Proxy: " + runningLabel(snapshot.Running),
-		"Health: " + snapshot.Settings.LatencyCheckDomain + snapshot.Settings.LatencyCheckPath,
-		"Interval: " + intervalLabel(snapshot.Settings.LatencyInterval),
+	details := []informationItem{
+		{label: "Adapter", value: valueOr(snapshot.Adapter, "unknown")},
+		{label: "Listener", value: valueOr(snapshot.ListenAddr, "not bound")},
+		{label: "DNS route", value: snapshot.DNSState.String()},
+		{label: "Proxy", value: runningLabel(snapshot.Running)},
+		{label: "Probe", value: snapshot.Settings.LatencyCheckDomain + snapshot.Settings.LatencyCheckPath},
+		{label: "Interval", value: intervalLabel(snapshot.Settings.LatencyInterval)},
 	}
-	return output.DetailBar(width).Render(strings.Join(packSegments(details, maxInt(1, width-2)), "\n"))
+	innerWidth := maxInt(1, output.ContentWidth(output.DetailBarStyle, width))
+	lines := renderInformationGrid(details, innerWidth, 20, 3, 10)
+	return output.DetailBar(width).Render(strings.Join(lines, "\n"))
 }
 
 func (model *Model) notificationView(width int) string {
@@ -256,64 +260,146 @@ func (model *Model) suggestionView(width, limit int) string {
 		start = len(matches) - limit
 	}
 	end := start + limit
-	innerWidth := maxInt(1, width-4)
+	innerWidth := maxInt(1, output.ContentWidth(output.SuggestionStyle, width))
 	rows := make([]string, 0, limit)
+	nameWidth := 0
+	for _, option := range matches {
+		nameWidth = maxInt(nameWidth, lipgloss.Width(option.name))
+	}
+	nameWidth = minInt(nameWidth, maxInt(4, innerWidth/4))
+	counterWidth := len(fmt.Sprintf("[%d/%d]", len(matches), len(matches)))
 	for index := start; index < end; index++ {
 		option := matches[index]
-		prefix := "  "
-		name := option.name
+		marker := " "
 		if index == selected {
-			prefix = "> "
-			name = output.CommandPromptStyle.Render(option.name)
+			marker = ">"
 		}
 		counter := fmt.Sprintf("[%d/%d]", index+1, len(matches))
-		availableDescription := maxInt(1, innerWidth-lipgloss.Width(prefix)-lipgloss.Width(option.name)-lipgloss.Width(counter)-4)
-		row := prefix + name + "  " + output.MutedStyle.Render(clip(option.description, availableDescription))
-		padding := maxInt(0, innerWidth-lipgloss.Width(row)-lipgloss.Width(counter))
-		row += strings.Repeat(" ", padding) + output.MutedStyle.Render(counter)
-		rows = append(rows, clip(row, innerWidth))
+		descriptionWidth := innerWidth - 1 - nameWidth - counterWidth - output.GridColumnGap*3
+		if descriptionWidth < 1 {
+			compactWidth := maxInt(1, innerWidth-1-counterWidth-output.GridColumnGap*2)
+			name := fit(option.name, compactWidth)
+			if index == selected {
+				name = output.CommandPromptStyle.Render(name)
+			}
+			rows = append(rows, output.JoinGridColumns(
+				marker,
+				name,
+				fitRight(counter, counterWidth),
+			))
+			continue
+		}
+
+		name := fit(option.name, nameWidth)
+		if index == selected {
+			name = output.CommandPromptStyle.Render(name)
+		}
+		rows = append(rows, output.JoinGridColumns(
+			marker,
+			name,
+			output.MutedStyle.Render(fit(option.description, descriptionWidth)),
+			output.MutedStyle.Render(fitRight(counter, counterWidth)),
+		))
 	}
 	return output.Suggestion(width).Render(strings.Join(rows, "\n"))
 }
 
 func (model *Model) helpView(width int) string {
-	text := "[j/k] Scroll Log   [/] Commands   [?] Help   [q] Quit   NetSieve " + version.Version
+	segments := []string{"[j/k] Scroll Log", "[/] Commands", "[?] Help", "[q] Quit", "NetSieve " + version.Version}
 	switch model.mode {
 	case modeCommand:
-		text = "Tab / Enter complete   Up / Down choose and scroll   Enter again executes   Esc cancel"
+		segments = []string{"Tab / Enter complete", "Up / Down choose and scroll", "Enter again executes", "Esc cancel"}
 	case modeSettings:
-		text = "Tab / Shift+Tab switch field   Ctrl+S save   Esc cancel"
+		segments = []string{"Tab / Shift+Tab switch field", "Ctrl+S save", "Esc cancel"}
 	case modeStatus:
-		text = "j/k or arrows scroll report   / commands   Esc logs   q quit"
+		segments = []string{"j/k or arrows scroll report", "/ commands", "Esc logs", "q quit"}
 	case modeConfirmExit:
-		text = "y confirm exit   n / Esc / Enter cancel"
+		segments = []string{"y confirm exit", "n / Esc / Enter cancel"}
 	}
+	text := strings.Join(segments, output.GridSeparator())
 	return output.Footer(width).Render(output.HelpStyle.Render(clip(text, maxInt(1, width-2))))
 }
 
 func (model *Model) settingsView(width int) string {
 	labels := [...]string{"DoH endpoint", "Latency interval", "Latency-check domain", "Latency API path"}
-	var builder strings.Builder
-	builder.WriteString("Settings\n\n")
+	innerWidth := maxInt(1, output.ContentWidth(output.SettingsStyle, width))
+	lines := []string{output.SectionTitleStyle.Render("SETTINGS"), ""}
 	for index, label := range labels {
-		prefix := "  "
-		if index == model.settings.active {
-			prefix = "> "
-		}
 		value := model.settings.fields[index]
-		builder.WriteString(prefix)
-		builder.WriteString(fit(label+":", 22))
-		builder.WriteString(" ")
-		if index == model.settings.active {
-			builder.WriteString(renderBuffer(value, maxInt(1, width-28)))
-		} else {
-			builder.WriteString(clip(value.String(), maxInt(1, width-28)))
-		}
-		builder.WriteString("\n")
+		lines = append(lines, renderSettingsField(label, value, index == model.settings.active, innerWidth)...)
 	}
-	builder.WriteString("\n")
-	builder.WriteString(output.MutedStyle.Render("Values are validated before they reach the running proxy."))
-	return output.SettingsPanel(width).Render(builder.String())
+	lines = append(lines, "", output.MutedStyle.Render(clip(
+		"Values are validated before they reach the running proxy.", innerWidth,
+	)))
+	return output.SettingsPanel(width).Render(strings.Join(lines, "\n"))
+}
+
+func renderSettingsField(label string, value textBuffer, active bool, width int) []string {
+	width = maxInt(1, width)
+	marker := " "
+	if active {
+		marker = output.CommandPromptStyle.Render(">")
+	}
+
+	const inlineFieldMinimumWidth = 42
+	if width < inlineFieldMinimumWidth {
+		indentWidth := minInt(width, 1+output.GridColumnGap)
+		labelWidth := maxInt(1, width-indentWidth)
+		labelLine := output.JoinGridColumns(marker, fit(label+":", labelWidth))
+		labelLine = fit(labelLine, width)
+
+		valueWidth := maxInt(1, width-indentWidth)
+		fieldValue := value.String()
+		if active {
+			fieldValue = renderBuffer(value, valueWidth)
+		} else {
+			fieldValue = clip(fieldValue, valueWidth)
+		}
+		valueLine := strings.Repeat(" ", indentWidth) + fit(fieldValue, valueWidth)
+		return []string{fit(labelLine, width), fit(valueLine, width)}
+	}
+
+	fieldWidth := maxInt(1, width-1-output.GridColumnGap)
+	labelWidth := minInt(22, maxInt(14, fieldWidth/3))
+	valueWidth := maxInt(1, fieldWidth-labelWidth-output.GridColumnGap)
+	fieldValue := value.String()
+	if active {
+		fieldValue = renderBuffer(value, valueWidth)
+	} else {
+		fieldValue = clip(fieldValue, valueWidth)
+	}
+	return []string{output.JoinGridColumns(
+		marker,
+		fit(label+":", labelWidth),
+		fit(fieldValue, valueWidth),
+	)}
+}
+
+func (model *Model) helpModalView(width int) string {
+	innerWidth := maxInt(1, output.ContentWidth(output.ModalStyle, width))
+	commands := []commandOption{
+		{name: "/connect", description: "start the encrypted DNS proxy"},
+		{name: "/disconnect", description: "restore managed DNS"},
+		{name: "/settings", description: "edit and save preferences"},
+		{name: "/refresh", description: "check endpoint latency now"},
+		{name: "/status", description: "open usage charts and runtime details"},
+		{name: "/clear", description: "reset logs, reports, messages, and usage totals"},
+		{name: "/quit", description: "restore DNS and exit"},
+	}
+	nameWidth := 0
+	for _, command := range commands {
+		nameWidth = maxInt(nameWidth, lipgloss.Width(command.name))
+	}
+	nameWidth = minInt(nameWidth, maxInt(1, innerWidth/3))
+	descriptionWidth := maxInt(1, innerWidth-nameWidth-output.GridColumnGap)
+	lines := []string{output.SectionTitleStyle.Render("COMMANDS"), ""}
+	for _, command := range commands {
+		lines = append(lines, output.JoinGridColumns(
+			fit(command.name, nameWidth),
+			fit(command.description, descriptionWidth),
+		))
+	}
+	return output.Modal(width).Render(strings.Join(lines, "\n"))
 }
 
 type logLayout struct {
@@ -322,7 +408,7 @@ type logLayout struct {
 }
 
 func queryLogLayout(width int) logLayout {
-	contentWidth := maxInt(1, width-2)
+	contentWidth := maxInt(1, output.ContentWidth(output.LogRowStyle, width))
 	var headings []string
 	var widths []int
 	switch {
@@ -339,7 +425,7 @@ func queryLogLayout(width int) logLayout {
 		headings = []string{"TIME", "TYPE", "DOMAIN", "STATUS"}
 		widths = []int{8, 6, 1, 8}
 	}
-	fixed := 2 * (len(widths) - 1)
+	fixed := output.GridColumnGap * (len(widths) - 1)
 	for index, columnWidth := range widths {
 		if index != 2 {
 			fixed += columnWidth
@@ -387,7 +473,7 @@ func formatColumns(values []string, widths []int) string {
 		}
 		columns = append(columns, fit(value, width))
 	}
-	return strings.Join(columns, "  ")
+	return output.JoinGridColumns(columns...)
 }
 
 func queryStatusLabel(event dns.QueryEvent) string {
@@ -446,28 +532,45 @@ func (model *Model) statusLines(width int) []string {
 		startedAt = time.Now()
 	}
 	state, _ := connectionState(snapshot)
-	innerWidth := maxInt(20, width-4)
-	lines := []string{
-		"NETSIEVE STATUS",
-		"",
-		fmt.Sprintf("Connection: %s   Proxy: %s   DNS route: %s", state, runningLabel(snapshot.Running), snapshot.DNSState.String()),
-		fmt.Sprintf("Endpoint: %s", snapshot.Endpoint),
-		fmt.Sprintf("Adapter: %s   Listener: %s", valueOr(snapshot.Adapter, "unknown"), valueOr(snapshot.ListenAddr, "not bound")),
-		fmt.Sprintf("Health probe: %s%s   Interval: %s", snapshot.Settings.LatencyCheckDomain, snapshot.Settings.LatencyCheckPath, intervalLabel(snapshot.Settings.LatencyInterval)),
-		fmt.Sprintf("Endpoint latency: %s   Report window: %s", model.latencyLabel(), compactDuration(time.Since(startedAt))),
-		fmt.Sprintf("Runtime: %s/%s   Shell: %s   Build: %s", platform.CurrentOS(), platform.CurrentArch(), platform.CurrentShell(), version.String()),
-		"",
-		"USAGE SINCE LAST CLEAR",
-		fmt.Sprintf("Queries: %d   Completed: %d   Pending: %d   Completion: %.1f%%", stats.Received, completed, pending, completionRate),
-		fmt.Sprintf("PASSED: %d   BLOCKED: %d   FAILED: %d   DROPPED: %d", passed, blocked, stats.Failed, stats.Dropped),
-		fmt.Sprintf("Traffic: %s request + %s response = %s", formatBytes(model.usage.requestBytes), formatBytes(model.usage.responseBytes), formatBytes(model.usage.requestBytes+model.usage.responseBytes)),
-		fmt.Sprintf("Average completed-query latency: %s   Detailed events: %d", durationOrDash(avgLatency), model.usage.queries),
-		"",
+	innerWidth := maxInt(1, output.ContentWidth(output.SettingsStyle, width))
+	lines := []string{output.SectionTitleStyle.Render("NETSIEVE STATUS")}
+
+	runtimeItems := []informationItem{
+		{label: "Connection", value: state},
+		{label: "Proxy", value: runningLabel(snapshot.Running)},
+		{label: "DNS route", value: snapshot.DNSState.String()},
+		{label: "Endpoint latency", value: model.latencyLabel()},
+		{label: "Adapter", value: valueOr(snapshot.Adapter, "unknown")},
+		{label: "Listener", value: valueOr(snapshot.ListenAddr, "not bound")},
+		{label: "Endpoint", value: snapshot.Endpoint},
+		{label: "Health probe", value: snapshot.Settings.LatencyCheckDomain + snapshot.Settings.LatencyCheckPath},
+		{label: "Interval", value: intervalLabel(snapshot.Settings.LatencyInterval)},
+		{label: "Report window", value: compactDuration(time.Since(startedAt))},
+		{label: "Runtime", value: platform.CurrentOS() + "/" + platform.CurrentArch()},
+		{label: "Shell", value: platform.CurrentShell()},
+		{label: "Build", value: version.String()},
 	}
+	lines = appendStatusSection(lines, "RUNTIME", renderInformationGrid(runtimeItems, innerWidth, 34, 2, 17))
+
+	usageItems := []informationItem{
+		{label: "Queries", value: fmt.Sprintf("%d", stats.Received)},
+		{label: "Completed", value: fmt.Sprintf("%d", completed)},
+		{label: "Pending", value: fmt.Sprintf("%d", pending)},
+		{label: "Completion", value: fmt.Sprintf("%.1f%%", completionRate)},
+		{label: "PASSED", value: fmt.Sprintf("%d", passed)},
+		{label: "BLOCKED", value: fmt.Sprintf("%d", blocked)},
+		{label: "FAILED", value: fmt.Sprintf("%d", stats.Failed)},
+		{label: "DROPPED", value: fmt.Sprintf("%d", stats.Dropped)},
+		{label: "Request traffic", value: formatBytes(model.usage.requestBytes)},
+		{label: "Response traffic", value: formatBytes(model.usage.responseBytes)},
+		{label: "Total traffic", value: formatBytes(model.usage.requestBytes + model.usage.responseBytes)},
+		{label: "Average latency", value: durationOrDash(avgLatency)},
+		{label: "Detailed events", value: fmt.Sprintf("%d", model.usage.queries)},
+	}
+	lines = appendStatusSection(lines, "USAGE SINCE LAST CLEAR", renderInformationGrid(usageItems, innerWidth, 25, 4, 17))
 
 	typeMetrics := metricsFromMap(model.usage.byType, 0)
-	lines = append(lines, chartLines("QUERY TYPES", typeMetrics, innerWidth)...)
-	lines = append(lines, "")
+	lines = appendStatusSection(lines, "QUERY TYPES", chartBodyLines(typeMetrics, innerWidth))
 	outcomes := []metric{
 		{label: "PASSED", value: passed},
 		{label: "BLOCKED", value: blocked},
@@ -475,14 +578,9 @@ func (model *Model) statusLines(width int) []string {
 		{label: "DROPPED", value: stats.Dropped},
 		{label: "PENDING", value: pending},
 	}
-	lines = append(lines, chartLines("OUTCOMES", outcomes, innerWidth)...)
-	lines = append(lines, "")
-	lines = append(lines, chartLines("TOP DOMAINS", metricsFromMap(model.usage.byDomain, 8), innerWidth)...)
-	lines = append(lines, "")
-	lines = append(lines, chartLines("TOP CLIENTS", metricsFromMap(model.usage.byClient, 6), innerWidth)...)
-	for index := range lines {
-		lines[index] = clip(lines[index], innerWidth)
-	}
+	lines = appendStatusSection(lines, "OUTCOMES", chartBodyLines(outcomes, innerWidth))
+	lines = appendStatusSection(lines, "TOP DOMAINS", chartBodyLines(metricsFromMap(model.usage.byDomain, 8), innerWidth))
+	lines = appendStatusSection(lines, "TOP CLIENTS", chartBodyLines(metricsFromMap(model.usage.byClient, 6), innerWidth))
 	return lines
 }
 
@@ -508,10 +606,9 @@ func metricsFromMap(values map[string]uint64, limit int) []metric {
 	return metrics
 }
 
-func chartLines(title string, metrics []metric, width int) []string {
-	lines := []string{title}
+func chartBodyLines(metrics []metric, width int) []string {
 	if len(metrics) == 0 {
-		return append(lines, "No data captured since the last clear.")
+		return []string{clip("No data captured since the last clear.", width)}
 	}
 	maximum := uint64(0)
 	labelWidth := 0
@@ -523,7 +620,8 @@ func chartLines(title string, metrics []metric, width int) []string {
 	}
 	labelWidth = minInt(labelWidth, maxInt(8, width/3))
 	countWidth := len(fmt.Sprintf("%d", maximum))
-	barWidth := maxInt(1, width-labelWidth-countWidth-3)
+	barWidth := maxInt(1, width-labelWidth-countWidth-output.GridColumnGap*2)
+	lines := make([]string, 0, len(metrics))
 	for _, item := range metrics {
 		filled := 0
 		if maximum > 0 && item.value > 0 {
@@ -533,9 +631,64 @@ func chartLines(title string, metrics []metric, width int) []string {
 			}
 		}
 		bar := strings.Repeat("#", filled) + strings.Repeat(".", maxInt(0, barWidth-filled))
-		lines = append(lines, fmt.Sprintf("%s %*d %s", fit(item.label, labelWidth), countWidth, item.value, bar))
+		lines = append(lines, output.JoinGridColumns(
+			fit(item.label, labelWidth),
+			fitRight(fmt.Sprintf("%d", item.value), countWidth),
+			bar,
+		))
 	}
 	return lines
+}
+
+func appendStatusSection(lines []string, title string, body []string) []string {
+	if len(lines) > 0 && lines[len(lines)-1] != "" {
+		lines = append(lines, "")
+	}
+	lines = append(lines, output.SectionTitleStyle.Render(title))
+	return append(lines, body...)
+}
+
+func renderInformationGrid(
+	items []informationItem,
+	width, minColumnWidth, maxColumns, labelWidth int,
+) []string {
+	width = maxInt(1, width)
+	columns := output.ResponsiveGridColumns(width, minColumnWidth, maxColumns)
+	if len(items) == 0 {
+		return []string{strings.Repeat(" ", width)}
+	}
+	lines := make([]string, 0, (len(items)+len(columns)-1)/len(columns))
+	for start := 0; start < len(items); start += len(columns) {
+		cells := make([]string, len(columns))
+		for column, columnWidth := range columns {
+			index := start + column
+			if index >= len(items) {
+				cells[column] = strings.Repeat(" ", columnWidth)
+				continue
+			}
+			cells[column] = renderInformationCell(items[index], columnWidth, labelWidth)
+		}
+		lines = append(lines, output.JoinGridColumns(cells...))
+	}
+	return lines
+}
+
+func renderInformationCell(item informationItem, width, preferredLabelWidth int) string {
+	width = maxInt(1, width)
+	label := strings.TrimSpace(item.label) + ":"
+	labelWidth := minInt(preferredLabelWidth, maxInt(1, width-output.GridColumnGap-1))
+	valueWidth := width - labelWidth - output.GridColumnGap
+	if valueWidth < 1 {
+		return fit(label+" "+item.value, width)
+	}
+
+	value := clip(item.value, valueWidth)
+	renderedValue := value
+	if item.renderValue != nil {
+		renderedValue = item.renderValue(value)
+	}
+	valuePadding := strings.Repeat(" ", maxInt(0, valueWidth-lipgloss.Width(value)))
+	return fit(label, labelWidth) + output.GridSeparator() + renderedValue + valuePadding
 }
 
 func (model *Model) displayedStats() dns.Stats {
@@ -613,6 +766,14 @@ func fit(value string, width int) string {
 	}
 	value = clip(value, width)
 	return value + strings.Repeat(" ", maxInt(0, width-lipgloss.Width(value)))
+}
+
+func fitRight(value string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	value = clip(value, width)
+	return strings.Repeat(" ", maxInt(0, width-lipgloss.Width(value))) + value
 }
 
 func clip(value string, width int) string {
@@ -721,32 +882,6 @@ func valueOr(value, fallback string) string {
 	return value
 }
 
-func packSegments(segments []string, width int) []string {
-	const separator = "   "
-	lines := make([]string, 0, 2)
-	current := ""
-	for _, segment := range segments {
-		segment = clip(segment, width)
-		candidate := segment
-		if current != "" {
-			candidate = current + separator + segment
-		}
-		if current != "" && lipgloss.Width(candidate) > width {
-			lines = append(lines, current)
-			current = segment
-			continue
-		}
-		current = candidate
-	}
-	if current != "" {
-		lines = append(lines, current)
-	}
-	if len(lines) == 0 {
-		return []string{""}
-	}
-	return lines
-}
-
 func percentage(part, total uint64) float64 {
 	if total == 0 {
 		return 0
@@ -805,9 +940,4 @@ func trimScreenMiddle(view string, height, headerHeight, bottomHeight int) strin
 		trimmed = append(trimmed, lines[len(lines)-keepBottom:]...)
 	}
 	return strings.Join(trimmed, "\n")
-}
-
-func headerField(label, value string, width int) string {
-	prefix := fit(label, 8) + " : "
-	return prefix + clip(value, maxInt(1, width-lipgloss.Width(prefix)))
 }
