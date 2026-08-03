@@ -1,65 +1,135 @@
-# Netsieve
+# NetSieve
 
-Netsieve is a small cross-platform terminal application that listens for
-local UDP DNS traffic on 127.0.0.1:53, forwards each query through an RFC
-8484 DNS-over-HTTPS endpoint, and points the active network adapter at the
-local proxy.
+NetSieve is a cross-platform terminal DNS proxy. It accepts local UDP DNS
+queries, forwards them through a pinned DNS-over-HTTPS transport, and can
+temporarily point the active network adapter at the local listener.
 
-## Build
+The terminal interface is intentionally session-only: query rows stay in
+memory and are discarded when the process exits.
+
+## Build and verification
 
 Go 1.22 or newer is required.
 
-~~~bash
-CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags="-s -w" \
-  -o netsieve ./cmd/netsieve
-~~~
+```bash
+GOCACHE="$PWD/.cache/go-build" go test ./...
+GOCACHE="$PWD/.cache/go-build" go test -race ./...
+GOCACHE="$PWD/.cache/go-build" go vet ./...
+go build -buildvcs=false -trimpath -o netsieve .
+```
 
-Run the test suite with:
+The entry point is [`main.go`](./main.go), at the repository root beside
+`go.mod` and `go.sum`.
 
-~~~bash
-go test ./...
-go test -race ./...
-~~~
+## Configuration
 
-## Run
+Settings are resolved in this order:
 
-Binding port 53 and changing adapter DNS normally require an elevated shell.
+1. built-in defaults;
+2. `~/.netsieve/settings.json` (or `%USERPROFILE%\\.netsieve\\settings.json`);
+3. process environment and an optional local `.env`;
+4. explicitly supplied command-line flags.
 
-~~~bash
-sudo ./netsieve
-sudo ./netsieve -doh https://example.com/dns-query
-~~~
+The default settings are:
 
-On Windows, start Netsieve from an Administrator terminal instead of using
-sudo. Use the arrow keys or j/k to navigate, Enter to select, and q to quit.
+```text
+DoH endpoint       https://dns.thebamfams.web.id
+Latency interval   10s
+Latency host       hole.thebamfams.web.id
+Latency API path   /api/info/login
+Local listener     127.0.0.1:53
+```
 
-Netsieve automatically detects the primary IPv4 adapter. It uses:
+Copy [`.env.example`](./.env.example) to `.env` for development. Supported
+variables are `NETSIEVE_DOH_URL`, `NETSIEVE_LATENCY_INTERVAL`,
+`NETSIEVE_LATENCY_DOMAIN`, `NETSIEVE_LATENCY_PATH`,
+`NETSIEVE_LISTEN_ADDR`, and `NETSIEVE_SETTINGS_PATH`. The legacy
+`NETSIEVE_HEALTH_DOMAIN` name is accepted as a compatibility alias.
 
-- resolvectl on Linux
-- networksetup on macOS
-- netsh on Windows
+The JSON store is created with a private directory (`0700`) and file (`0600`)
+and is written atomically. The settings screen can edit the endpoint, interval,
+latency host, and API path; setting the interval to `0` disables scheduled
+checks.
 
-The DoH hostname is resolved and pinned before system DNS is redirected,
-preventing the upstream HTTPS connection from recursively resolving through
-the local proxy.
+Flags:
 
-## DNS recovery
+```text
+-doh URL
+-latency-interval DURATION
+-latency-domain HOST       ( -health-domain is a legacy alias )
+-latency-path PATH
+-listen ADDRESS
+-settings PATH
+-version
+```
 
-Normal exits, Ctrl+C, and SIGTERM restore the adapter's managed DNS
-configuration. A forced termination such as SIGKILL, power loss, or a
-process crash cannot run cleanup. If DNS still points to loopback afterward,
-restore it manually:
+## Latency checks
 
-~~~bash
-# Linux
-sudo resolvectl revert ADAPTER
+Latency checks are lightweight HTTP `GET` requests to the configured host and
+path (the default is `/api/info/login`). NetSieve validates the JSON response's
+`dns: true` field and reports the client-side round-trip time. No DNS question
+is built for a health check, and the DNS root (`.`) is never queried by this
+path, avoiding unnecessary Pi-hole/upstream blocklist noise.
 
-# macOS
-sudo networksetup -setdnsservers "NETWORK SERVICE" Empty
+## Safe lifecycle and network recovery
 
-# Windows (Administrator terminal)
-netsh interface ip set dns name="ADAPTER" dhcp
-~~~
+On connect, NetSieve captures the adapter's current DNS configuration before
+installing `127.0.0.1`. On disconnect, `/quit`, `q`, `Ctrl+C` confirmation, and
+`SIGTERM`, it restores that configuration before stopping the UDP listener. A
+failed restoration leaves the listener available and keeps the UI open so the
+operation can be retried.
 
-Another DNS service already bound to 127.0.0.1:53 must be stopped or
-reconfigured before Netsieve can start.
+The original adapter state is also written to a private recovery journal before
+redirection. If the process is killed or crashes before its defer/signal path
+can run, the next launch attempts restoration before starting the proxy.
+
+When the active adapter changes (for example Wi-Fi to Ethernet), a background
+listener detects it, restores the old adapter, refreshes pinned upstream
+transports, and redirects the new adapter. Failed transitions leave the new
+adapter on its original DNS configuration and retry on the next observation.
+
+Changing DNS requires administrator/root privileges. Platform commands are:
+
+```text
+Linux    resolvectl
+macOS    networksetup
+Windows  netsh
+```
+
+## TUI controls
+
+```text
+j/k or arrows       scroll the live query log
+/                   focus the slash command bar
+Tab / Enter         complete the highlighted command suggestion
+q                   initiate immediate safe shutdown
+Ctrl+C              open “Are you sure you want to exit? (y/N)”
+```
+
+Available slash commands include `/connect`, `/disconnect`, `/settings`,
+`/refresh`, `/status`, `/clear`, `/help`, and `/quit`. `/quit` performs the
+same safe shutdown without opening the confirmation modal.
+
+The header shows the endpoint, current latency, query total, and Active/Idle/
+Disconnected state. The main table displays timestamp, query type, domain,
+action status, and latency. Query data is never persisted.
+
+## Layout
+
+```text
+main.go              root entry point
+cmd/                 flags, .env loading, signals, and Bubble Tea bootstrap
+internal/config/     runtime defaults and dotenv parsing
+internal/dns/        DNS wire parsing, DoH forwarding, and HTTP health probes
+internal/proxy/      lifecycle controller and per-platform DNS transactions
+internal/storage/    settings validation and atomic JSON persistence
+internal/ui/         Bubble Tea/Lip Gloss model, views, and interactions
+pkg/version/         build metadata
+pkg/platform/        OS, shell, path, and adapter helpers
+pkg/output/          shared terminal styles and responsive layout helpers
+```
+
+`pkg/` intentionally contains only `version`, `platform`, and `output`.
+
+The UI tokens are documented in [`color-pallete.md`](./color-pallete.md):
+Crail `#C15F3C`, Cloudy `#B1ADA1`, Pampas `#F4F3EE`, and White `#FFFFFF`.
