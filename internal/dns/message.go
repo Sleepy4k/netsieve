@@ -102,13 +102,17 @@ func decodeDNSName(message []byte, offset int) (name string, next int, err error
 	return "", 0, errors.New("too many DNS name indirections")
 }
 
+// qtypeNames is package level because qtypeName runs once per query; building
+// the map inside the function rebuilt all eighteen entries on every lookup.
+var qtypeNames = map[uint16]string{
+	1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR",
+	15: "MX", 16: "TXT", 28: "AAAA", 33: "SRV", 35: "NAPTR",
+	43: "DS", 46: "RRSIG", 47: "NSEC", 48: "DNSKEY",
+	52: "TLSA", 64: "SVCB", 65: "HTTPS", 255: "ANY",
+}
+
 func qtypeName(qtype uint16) string {
-	if name, ok := map[uint16]string{
-		1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR",
-		15: "MX", 16: "TXT", 28: "AAAA", 33: "SRV", 35: "NAPTR",
-		43: "DS", 46: "RRSIG", 47: "NSEC", 48: "DNSKEY",
-		52: "TLSA", 64: "SVCB", 65: "HTTPS", 255: "ANY",
-	}[qtype]; ok {
+	if name, ok := qtypeNames[qtype]; ok {
 		return name
 	}
 	return fmt.Sprintf("TYPE%d", qtype)
@@ -186,14 +190,28 @@ func validateDNSResponse(request, response []byte) (int, error) {
 	return int(responseFlags & 0x000f), nil
 }
 
-func buildServerFailure(request []byte) []byte {
+// RFC 1035 response codes NetSieve generates locally.
+const (
+	rcodeNoError  = 0
+	rcodeServFail = 2
+	rcodeNXDomain = 3
+	rcodeRefused  = 5
+)
+
+// buildSyntheticResponse echoes a request's header and question and applies the
+// supplied response code and answer section. Every locally generated
+// answer — upstream failures and blocklist hits alike — goes through here so the
+// header flags and section counts can only be written one way.
+//
+// answers must encode answerCount records whose owner name is the compression
+// pointer 0xC00C, which refers to the question name at offset 12.
+func buildSyntheticResponse(request []byte, rcode int, answers []byte, answerCount uint16) []byte {
 	if len(request) < dnsHeaderSize {
 		return nil
 	}
-	question, questionErr := firstQuestion(request)
 	response := append([]byte(nil), request[:dnsHeaderSize]...)
 	questionCount := uint16(0)
-	if questionErr == nil {
+	if question, err := firstQuestion(request); err == nil {
 		// Preserve the original wire question when it is self-contained. A
 		// compressed name can point outside the copied bytes, so omit it instead
 		// of returning a response with a dangling compression pointer.
@@ -202,15 +220,26 @@ func buildServerFailure(request []byte) []byte {
 			questionCount = 1
 		}
 	}
+	if questionCount == 0 {
+		// Without an echoed question the 0xC00C owner pointers in answers would
+		// dangle, so the answer section is dropped with it.
+		answers, answerCount = nil, 0
+	}
+	response = append(response, answers...)
+
 	requestFlags := binary.BigEndian.Uint16(request[2:4])
-	flags := uint16(0x8000 | 0x0080 | 0x0002)          // response, recursion available, SERVFAIL
-	flags |= requestFlags & (0x7800 | 0x0100 | 0x0010) // opcode, RD, CD
+	flags := uint16(0x8000|0x0080) | uint16(rcode)&0x000f // response, recursion available
+	flags |= requestFlags & (0x7800 | 0x0100 | 0x0010)    // opcode, RD, CD
 	binary.BigEndian.PutUint16(response[2:4], flags)
 	binary.BigEndian.PutUint16(response[4:6], questionCount)
-	binary.BigEndian.PutUint16(response[6:8], 0)
+	binary.BigEndian.PutUint16(response[6:8], answerCount)
 	binary.BigEndian.PutUint16(response[8:10], 0)
 	binary.BigEndian.PutUint16(response[10:12], 0)
 	return response
+}
+
+func buildServerFailure(request []byte) []byte {
+	return buildSyntheticResponse(request, rcodeServFail, nil, 0)
 }
 
 func nameUsesCompression(message []byte, offset int) bool {

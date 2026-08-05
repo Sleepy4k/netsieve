@@ -3,6 +3,7 @@ package ui
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
@@ -89,9 +90,73 @@ func (buffer *textBuffer) move(delta int) {
 
 func (buffer textBuffer) String() string { return string(buffer.runes) }
 
+// settingsField describes one editable row of the settings form. Keeping the
+// label, the value it is seeded with, and the way it is applied in a single
+// entry means adding a setting is one addition here rather than four parallel
+// edits across the model, the view, and the validator.
+type settingsField struct {
+	label string
+	read  func(storage.Settings) string
+	apply func(*storage.Settings, string) error
+}
+
+var settingsFields = []settingsField{
+	{
+		label: "DoH endpoint",
+		read:  func(settings storage.Settings) string { return settings.DoHURL },
+		apply: func(settings *storage.Settings, value string) error {
+			settings.DoHURL = value
+			return nil
+		},
+	},
+	{
+		label: "Latency interval",
+		read:  func(settings storage.Settings) string { return settings.LatencyInterval.String() },
+		apply: func(settings *storage.Settings, value string) error {
+			interval, err := time.ParseDuration(value)
+			if err != nil {
+				return fmt.Errorf("latency interval: %w", err)
+			}
+			settings.LatencyInterval = interval
+			return nil
+		},
+	},
+	{
+		label: "Latency-check domain",
+		read:  func(settings storage.Settings) string { return settings.LatencyCheckDomain },
+		apply: func(settings *storage.Settings, value string) error {
+			settings.LatencyCheckDomain = value
+			return nil
+		},
+	},
+	{
+		label: "Latency API path",
+		read:  func(settings storage.Settings) string { return settings.LatencyCheckPath },
+		apply: func(settings *storage.Settings, value string) error {
+			settings.LatencyCheckPath = value
+			return nil
+		},
+	},
+}
+
 type settingsForm struct {
-	fields [4]textBuffer
+	values []textBuffer
 	active int
+}
+
+// field returns the buffer under the cursor, or nil when no form is open.
+func (form *settingsForm) field() *textBuffer {
+	if form.active < 0 || form.active >= len(form.values) {
+		return nil
+	}
+	return &form.values[form.active]
+}
+
+func (form *settingsForm) moveField(delta int) {
+	if len(form.values) == 0 {
+		return
+	}
+	form.active = (form.active + delta + len(form.values)) % len(form.values)
 }
 
 type commandOption struct {
@@ -112,12 +177,11 @@ var commandOptions = []commandOption{
 
 func newSettingsForm(value storage.Settings) settingsForm {
 	value = value.Normalized()
-	return settingsForm{fields: [4]textBuffer{
-		newTextBuffer(value.DoHURL),
-		newTextBuffer(value.LatencyInterval.String()),
-		newTextBuffer(value.LatencyCheckDomain),
-		newTextBuffer(value.LatencyCheckPath),
-	}}
+	values := make([]textBuffer, len(settingsFields))
+	for index, field := range settingsFields {
+		values[index] = newTextBuffer(field.read(value))
+	}
+	return settingsForm{values: values}
 }
 
 type usageSummary struct {
@@ -178,14 +242,14 @@ func (usage *usageSummary) record(event dns.QueryEvent) {
 		usage.latencyTotal += event.Duration
 		usage.latencyCount++
 	}
-	switch queryStatusLabel(event) {
-	case "PASSED":
+	switch event.Outcome() {
+	case dns.OutcomePassed:
 		usage.passed++
-	case "BLOCKED":
+	case dns.OutcomeBlocked:
 		usage.blocked++
-	case "DROPPED":
+	case dns.OutcomeDropped:
 		usage.dropped++
-	case "ERROR":
+	case dns.OutcomeError:
 		usage.failed++
 	}
 }

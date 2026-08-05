@@ -32,6 +32,40 @@ type QueryEvent struct {
 	RCode        *int
 }
 
+// Outcome is the display classification of a query.
+type Outcome string
+
+const (
+	OutcomePending Outcome = "PENDING"
+	OutcomePassed  Outcome = "PASSED"
+	OutcomeBlocked Outcome = "BLOCKED"
+	OutcomeDropped Outcome = "DROPPED"
+	OutcomeError   Outcome = "ERROR"
+)
+
+// Outcome classifies a query for display and usage accounting. It lives beside
+// the event rather than in the view because the report totals and the rendered
+// log must agree on what counts as blocked.
+//
+// An upstream filter such as Pi-hole signals a block through NXDOMAIN or
+// REFUSED rather than through a distinct status, so a successful exchange with
+// either response code is reported as blocked.
+func (event QueryEvent) Outcome() Outcome {
+	switch event.Status {
+	case QuerySuccess:
+		if event.RCode != nil && (*event.RCode == rcodeNXDomain || *event.RCode == rcodeRefused) {
+			return OutcomeBlocked
+		}
+		return OutcomePassed
+	case QueryPending:
+		return OutcomePending
+	case QueryDropped:
+		return OutcomeDropped
+	default:
+		return OutcomeError
+	}
+}
+
 // Stats contains a race-free snapshot of proxy counters. Completion counters
 // are mutually exclusive: each received query ends as succeeded, failed, or
 // dropped.

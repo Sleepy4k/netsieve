@@ -93,6 +93,42 @@ func NewProxyWithLatency(endpoint, listenAddr, latencyDomain, latencyPath string
 	}
 }
 
+// transports is one generation of pinned upstream clients.
+type transports struct {
+	doh     *http.Client
+	latency *http.Client
+}
+
+func (set transports) closeIdle() {
+	if set.doh != nil {
+		set.doh.CloseIdleConnections()
+	}
+	if set.latency != nil && set.latency != set.doh {
+		set.latency.CloseIdleConnections()
+	}
+}
+
+// buildTransports resolves and pins both upstream clients. They are built as a
+// pair so a half-configured proxy is never installed: if the latency client
+// cannot be prepared, the DoH client is discarded with it.
+func (p *Proxy) buildTransports(ctx context.Context) (transports, error) {
+	doh, err := newDoHClient(ctx, p.endpoint, config.DefaultTimeout)
+	if err != nil {
+		return transports{}, err
+	}
+	probeURL, err := p.latencyURL()
+	if err != nil {
+		doh.CloseIdleConnections()
+		return transports{}, err
+	}
+	latency, err := newDoHClient(ctx, probeURL, config.HealthCheckTimeout)
+	if err != nil {
+		doh.CloseIdleConnections()
+		return transports{}, fmt.Errorf("prepare latency endpoint: %w", err)
+	}
+	return transports{doh: doh, latency: latency}, nil
+}
+
 // Prepare resolves and pins the endpoint's current addresses. Call it before
 // redirecting system DNS. It is safe and inexpensive to call repeatedly.
 func (p *Proxy) Prepare(ctx context.Context) error {
@@ -105,83 +141,34 @@ func (p *Proxy) Prepare(ctx context.Context) error {
 	p.clientMu.Lock()
 	defer p.clientMu.Unlock()
 	if p.client != nil {
-		if p.latencyClient == nil {
-			p.latencyClient = p.client
-		}
 		return nil
 	}
-	client, err := newDoHClient(ctx, p.endpoint, config.DefaultTimeout)
+	built, err := p.buildTransports(ctx)
 	if err != nil {
 		return err
 	}
-	probeURL, err := p.latencyURL()
-	if err != nil {
-		client.CloseIdleConnections()
-		return err
-	}
-	latencyClient, err := newDoHClient(ctx, probeURL, config.HealthCheckTimeout)
-	if err != nil {
-		client.CloseIdleConnections()
-		return fmt.Errorf("prepare latency endpoint: %w", err)
-	}
-	p.client = client
-	p.latencyClient = latencyClient
+	p.client, p.latencyClient = built.doh, built.latency
 	return nil
 }
 
-func (p *Proxy) prepareLatencyClient(ctx context.Context) error {
-	p.clientMu.Lock()
-	defer p.clientMu.Unlock()
-	if p.latencyClient != nil {
-		return nil
-	}
-	probeURL, err := p.latencyURL()
-	if err != nil {
-		return err
-	}
-	client, err := newDoHClient(ctx, probeURL, config.HealthCheckTimeout)
-	if err != nil {
-		return err
-	}
-	p.latencyClient = client
-	return nil
-}
-
-// RebindNetwork refreshes the pinned upstream transport after the host's
-// active network adapter changes. The replacement is prepared before the old
-// transport is discarded, so in-flight requests can complete safely.
+// RebindNetwork refreshes the pinned upstream transports after the host's
+// active network adapter changes. The replacements are prepared before the old
+// transports are discarded, so in-flight requests can complete safely.
 func (p *Proxy) RebindNetwork(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	client, err := newDoHClient(ctx, p.endpoint, config.DefaultTimeout)
+	built, err := p.buildTransports(ctx)
 	if err != nil {
-		return fmt.Errorf("refresh DoH transport: %w", err)
-	}
-	probeURL, err := p.latencyURL()
-	if err != nil {
-		client.CloseIdleConnections()
-		return err
-	}
-	latencyClient, err := newDoHClient(ctx, probeURL, config.HealthCheckTimeout)
-	if err != nil {
-		client.CloseIdleConnections()
-		return fmt.Errorf("refresh latency transport: %w", err)
+		return fmt.Errorf("refresh upstream transports: %w", err)
 	}
 
 	p.clientMu.Lock()
-	previousClient := p.client
-	previousLatency := p.latencyClient
-	p.client = client
-	p.latencyClient = latencyClient
+	previous := transports{doh: p.client, latency: p.latencyClient}
+	p.client, p.latencyClient = built.doh, built.latency
 	p.clientMu.Unlock()
 
-	if previousClient != nil {
-		previousClient.CloseIdleConnections()
-	}
-	if previousLatency != nil && previousLatency != previousClient {
-		previousLatency.CloseIdleConnections()
-	}
+	previous.closeIdle()
 	return nil
 }
 
@@ -305,13 +292,9 @@ func (p *Proxy) stopRun(run *proxyRun) {
 
 func (p *Proxy) closeIdleClients() {
 	p.clientMu.Lock()
-	defer p.clientMu.Unlock()
-	if p.client != nil {
-		p.client.CloseIdleConnections()
-	}
-	if p.latencyClient != nil && p.latencyClient != p.client {
-		p.latencyClient.CloseIdleConnections()
-	}
+	current := transports{doh: p.client, latency: p.latencyClient}
+	p.clientMu.Unlock()
+	current.closeIdle()
 }
 
 func (p *Proxy) listen(run *proxyRun) {
@@ -413,16 +396,7 @@ func (p *Proxy) accept(run *proxyRun, packet []byte, clientAddress *net.UDPAddr)
 	p.emit(event)
 
 	if parseErr != nil {
-		p.counts.failed.Add(1)
-		event.Status = QueryError
-		event.Duration = time.Since(now)
-		event.Error = parseErr.Error()
-		responseSize, writeErr := p.writeServerFailure(run, packet, clientAddress)
-		event.ResponseSize = responseSize
-		if writeErr != nil {
-			event.Error += "; write DNS error response: " + writeErr.Error()
-		}
-		p.emit(event)
+		p.completeWithFailure(run, event, packet, clientAddress, QueryError, parseErr.Error())
 		return
 	}
 
@@ -432,11 +406,7 @@ func (p *Proxy) accept(run *proxyRun, packet []byte, clientAddress *net.UDPAddr)
 		if !run.accepting {
 			run.workersMu.Unlock()
 			<-run.slots
-			p.counts.failed.Add(1)
-			event.Status = QueryError
-			event.Duration = time.Since(now)
-			event.Error = "proxy listener is stopping"
-			p.emit(event)
+			p.completeWithFailure(run, event, packet, clientAddress, QueryError, "proxy listener is stopping")
 			return
 		}
 		run.workers.Add(1)
@@ -447,17 +417,44 @@ func (p *Proxy) accept(run *proxyRun, packet []byte, clientAddress *net.UDPAddr)
 			p.forward(run, packet, clientAddress, event)
 		}()
 	default:
+		p.completeWithFailure(run, event, packet, clientAddress, QueryDropped,
+			"proxy is at its concurrent query limit")
+	}
+}
+
+// completeWithFailure finalizes a failed query in one place: it counts the
+// outcome, answers the client with SERVFAIL so the resolver fails fast instead
+// of waiting for a timeout, and emits the completion event. Routing every
+// failure through here keeps the counters, the client response, and the log
+// entry from drifting apart.
+//
+// Pass a nil packet when no response should be written, for example after the
+// write itself has already failed.
+func (p *Proxy) completeWithFailure(
+	run *proxyRun,
+	event QueryEvent,
+	packet []byte,
+	clientAddress *net.UDPAddr,
+	status QueryStatus,
+	cause string,
+) {
+	if status == QueryDropped {
 		p.counts.dropped.Add(1)
-		event.Status = QueryDropped
-		event.Duration = time.Since(now)
-		event.Error = "proxy is at its concurrent query limit"
+	} else {
+		status = QueryError
+		p.counts.failed.Add(1)
+	}
+	event.Status = status
+	event.Duration = time.Since(event.Time)
+	event.Error = cause
+	if packet != nil && clientAddress != nil {
 		responseSize, writeErr := p.writeServerFailure(run, packet, clientAddress)
 		event.ResponseSize = responseSize
 		if writeErr != nil {
 			event.Error += "; write DNS error response: " + writeErr.Error()
 		}
-		p.emit(event)
 	}
+	p.emit(event)
 }
 
 func (p *Proxy) emit(event QueryEvent) {

@@ -6,8 +6,25 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
+// Responsive width breakpoints. Views consult these instead of embedding their
+// own literals, so the header, query table, forms, and reports reflow together
+// rather than each at its own arbitrary threshold.
 const (
-	stackedHeaderWidth = 34
+	// WidthStackedHeader is the width below which the logo stacks above the
+	// runtime grid instead of sitting beside it.
+	WidthStackedHeader = 34
+	// WidthInlineField is the narrowest width where a form label and its value
+	// fit on one line.
+	WidthInlineField = 42
+	// WidthLatency is the narrowest width that also shows query latency.
+	WidthLatency = 62
+	// WidthClient additionally shows the requesting client address.
+	WidthClient = 86
+	// WidthFullLogo is the narrowest width where the full ASCII logo fits
+	// beside the runtime information grid.
+	WidthFullLogo = 92
+	// WidthDetailed additionally shows request and response payload sizes.
+	WidthDetailed = 124
 
 	// GridColumnGap is the shared horizontal rhythm for tabular and
 	// information-dense UI. Keeping it in one place prevents individual views
@@ -15,12 +32,35 @@ const (
 	GridColumnGap = 2
 )
 
+// GridPreset describes one information grid's rhythm: how narrow a cell may get
+// before columns are dropped, how many columns to attempt, and how much room the
+// labels reserve. Naming the combinations keeps callers from passing bare
+// numeric tuples that are impossible to read at the call site.
+type GridPreset struct {
+	MinColumnWidth int
+	MaxColumns     int
+	LabelWidth     int
+}
+
+var (
+	// HeaderGrid is the paired status fields inside the header card.
+	HeaderGrid = GridPreset{MinColumnWidth: 19, MaxColumns: 2, LabelWidth: 10}
+	// HeaderRowGrid is a single full-width header row such as the endpoint.
+	HeaderRowGrid = GridPreset{MinColumnWidth: 19, MaxColumns: 1, LabelWidth: 10}
+	// DetailGrid is the runtime strip above the live query log.
+	DetailGrid = GridPreset{MinColumnWidth: 20, MaxColumns: 3, LabelWidth: 10}
+	// RuntimeGrid is the wider runtime section of the /status report.
+	RuntimeGrid = GridPreset{MinColumnWidth: 34, MaxColumns: 2, LabelWidth: 17}
+	// UsageGrid is the dense counter section of the /status report.
+	UsageGrid = GridPreset{MinColumnWidth: 25, MaxColumns: 4, LabelWidth: 17}
+)
+
 // HeaderColumns sizes the logo from its content instead of reserving a fixed
 // fraction of the terminal. The information panel receives every remaining
 // column and begins immediately after the logo.
 func HeaderColumns(width int, logoContent string) (logoWidth, infoWidth int, stacked bool) {
 	width = max(0, width)
-	if width < stackedHeaderWidth {
+	if width < WidthStackedHeader {
 		return width, width, true
 	}
 	logoWidth = max(0, lipgloss.Width(logoContent))

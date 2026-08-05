@@ -472,87 +472,111 @@ func (controller *Controller) ApplySettings(ctx context.Context, next storage.Se
 	controller.mu.RUnlock()
 
 	next = next.Normalized()
-	recreate := previous.DoHURL != next.DoHURL ||
-		previous.LatencyCheckDomain != next.LatencyCheckDomain ||
-		previous.LatencyCheckPath != next.LatencyCheckPath
-	if !recreate {
-		if controller.store != nil {
-			if err := controller.store.Save(next); err != nil {
-				return fmt.Errorf("save settings: %w", err)
-			}
-		}
-		controller.mu.Lock()
-		controller.settings = next
-		if previous.LatencyInterval != next.LatencyInterval {
-			controller.latency = 0
-			controller.latencyErr = nil
-		}
-		controller.mu.Unlock()
-		return nil
+	if !upstreamChanged(previous, next) {
+		return controller.applySettingsInPlace(previous, next)
 	}
 
-	candidate := controller.newProxy(next.DoHURL, controller.listenAddr, next.LatencyCheckDomain, next.LatencyCheckPath)
-	if !connected && controller.manager.State() == StateOriginal {
-		if err := candidate.Prepare(ctx); err != nil {
-			return fmt.Errorf("prepare new DoH endpoint: %w", err)
-		}
-		if controller.store != nil {
-			if err := controller.store.Save(next); err != nil {
-				return fmt.Errorf("save settings: %w", err)
-			}
-		}
-		current.Stop()
-		oldStats := current.Stats()
-		controller.installProxy(candidate, next, oldStats, false)
-		return nil
-	}
-
+	// The pinned upstream changed, so the proxy must be replaced. System DNS is
+	// restored first when it is redirected: the replacement transport has to
+	// resolve and dial without routing through the listener being torn down.
 	if connected || controller.manager.State() != StateOriginal {
 		if err := controller.manager.Restore(ctx); err != nil {
 			return fmt.Errorf("restore system DNS before applying settings; existing proxy remains active: %w", err)
 		}
 	}
-	if !connected {
-		if err := candidate.Prepare(ctx); err != nil {
-			return fmt.Errorf("prepare new DoH endpoint: %w", err)
-		}
-		if controller.store != nil {
-			if err := controller.store.Save(next); err != nil {
-				return fmt.Errorf("save settings: %w", err)
-			}
-		}
-		current.Stop()
-		oldStats := current.Stats()
-		controller.installProxy(candidate, next, oldStats, false)
-		return nil
-	}
 
+	candidate := controller.newProxy(next.DoHURL, controller.listenAddr, next.LatencyCheckDomain, next.LatencyCheckPath)
+	if !connected {
+		return controller.swapIdleProxy(ctx, current, candidate, next)
+	}
+	return controller.swapConnectedProxy(ctx, current, candidate, previous, next)
+}
+
+// upstreamChanged reports whether new settings require a different proxy
+// instance. Only the pinned upstream identity does; the latency interval is a
+// scheduling concern applied to the running proxy.
+func upstreamChanged(previous, next storage.Settings) bool {
+	return previous.DoHURL != next.DoHURL ||
+		previous.LatencyCheckDomain != next.LatencyCheckDomain ||
+		previous.LatencyCheckPath != next.LatencyCheckPath
+}
+
+func (controller *Controller) applySettingsInPlace(previous, next storage.Settings) error {
+	if err := controller.saveSettings(next); err != nil {
+		return err
+	}
+	controller.mu.Lock()
+	controller.settings = next
+	if previous.LatencyInterval != next.LatencyInterval {
+		controller.latency = 0
+		controller.latencyErr = nil
+	}
+	controller.mu.Unlock()
+	return nil
+}
+
+// swapIdleProxy replaces a proxy that is not listening. Nothing is bound, so the
+// candidate only has to be preparable and no rollback is needed: the previous
+// stopped proxy has no state left to restore.
+func (controller *Controller) swapIdleProxy(
+	ctx context.Context,
+	current, candidate proxy,
+	next storage.Settings,
+) error {
+	if err := candidate.Prepare(ctx); err != nil {
+		return fmt.Errorf("prepare new DoH endpoint: %w", err)
+	}
+	if err := controller.saveSettings(next); err != nil {
+		return err
+	}
+	current.Stop()
+	controller.installProxy(candidate, next, current.Stats(), false)
+	return nil
+}
+
+// swapConnectedProxy replaces a live proxy transactionally. Any failure returns
+// the host to the previous proxy, the previous settings, and its original DNS
+// route; settings are saved only once the swap has succeeded.
+func (controller *Controller) swapConnectedProxy(
+	ctx context.Context,
+	current, candidate proxy,
+	previous, next storage.Settings,
+) error {
 	current.Stop()
 	oldStats := current.Stats()
 	if err := candidate.Prepare(ctx); err != nil {
-		return controller.rollbackSettings(ctx, current, previous, fmt.Errorf("prepare new DoH endpoint: %w", err), connected)
+		return controller.rollbackSettings(ctx, current, previous,
+			fmt.Errorf("prepare new DoH endpoint: %w", err), true)
 	}
 	if err := candidate.Start(); err != nil {
-		return controller.rollbackSettings(ctx, current, previous, fmt.Errorf("start reconfigured proxy: %w", err), connected)
+		return controller.rollbackSettings(ctx, current, previous,
+			fmt.Errorf("start reconfigured proxy: %w", err), true)
 	}
-	if connected {
-		if err := controller.manager.Redirect(ctx); err != nil {
-			if controller.manager.State() != StateOriginal {
-				// The OS may already use loopback. Keep this working candidate
-				// alive and accurately expose the uncertain connected state.
-				controller.installProxy(candidate, next, oldStats, true)
-				return fmt.Errorf("redirect system DNS after applying settings; new proxy kept active: %w", err)
-			}
-			candidate.Stop()
-			return controller.rollbackSettings(ctx, current, previous, fmt.Errorf("redirect system DNS after applying settings: %w", err), true)
+	if err := controller.manager.Redirect(ctx); err != nil {
+		if controller.manager.State() != StateOriginal {
+			// The OS may already point at loopback. Keep this working candidate
+			// alive and expose the uncertain connected state accurately.
+			controller.installProxy(candidate, next, oldStats, true)
+			return fmt.Errorf("redirect system DNS after applying settings; new proxy kept active: %w", err)
 		}
+		candidate.Stop()
+		return controller.rollbackSettings(ctx, current, previous,
+			fmt.Errorf("redirect system DNS after applying settings: %w", err), true)
 	}
 
-	controller.installProxy(candidate, next, oldStats, connected)
-	if controller.store != nil {
-		if err := controller.store.Save(next); err != nil {
-			return fmt.Errorf("settings applied but could not be saved: %w", err)
-		}
+	controller.installProxy(candidate, next, oldStats, true)
+	if err := controller.saveSettings(next); err != nil {
+		return fmt.Errorf("settings applied but could not be saved: %w", err)
+	}
+	return nil
+}
+
+func (controller *Controller) saveSettings(settings storage.Settings) error {
+	if controller.store == nil {
+		return nil
+	}
+	if err := controller.store.Save(settings); err != nil {
+		return fmt.Errorf("save settings: %w", err)
 	}
 	return nil
 }

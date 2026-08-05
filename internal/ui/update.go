@@ -430,18 +430,24 @@ func (model *Model) handleSettingsKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 			})
 	}
 
-	field := &model.settings.fields[model.settings.active]
 	switch key.Type {
 	case tea.KeyEsc:
 		model.mode = modeHome
 		model.status = "Settings changes canceled."
+		return model, nil
 	case tea.KeyTab:
-		model.settings.active = (model.settings.active + 1) % len(model.settings.fields)
+		model.settings.moveField(1)
+		return model, nil
 	case tea.KeyShiftTab:
-		model.settings.active--
-		if model.settings.active < 0 {
-			model.settings.active = len(model.settings.fields) - 1
-		}
+		model.settings.moveField(-1)
+		return model, nil
+	}
+
+	field := model.settings.field()
+	if field == nil {
+		return model, nil
+	}
+	switch key.Type {
 	case tea.KeyBackspace:
 		field.backspace()
 	case tea.KeyDelete:
@@ -463,16 +469,14 @@ func (model *Model) handleSettingsKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (model *Model) settingsValue() (storage.Settings, error) {
-	interval, err := time.ParseDuration(strings.TrimSpace(model.settings.fields[1].String()))
-	if err != nil {
-		return storage.Settings{}, fmt.Errorf("latency interval: %w", err)
-	}
-	value := storage.Settings{
-		SchemaVersion:      storage.CurrentSchemaVersion,
-		DoHURL:             strings.TrimSpace(model.settings.fields[0].String()),
-		LatencyInterval:    interval,
-		LatencyCheckDomain: strings.TrimSpace(model.settings.fields[2].String()),
-		LatencyCheckPath:   strings.TrimSpace(model.settings.fields[3].String()),
+	value := storage.Settings{SchemaVersion: storage.CurrentSchemaVersion}
+	for index, field := range settingsFields {
+		if index >= len(model.settings.values) {
+			break
+		}
+		if err := field.apply(&value, strings.TrimSpace(model.settings.values[index].String())); err != nil {
+			return storage.Settings{}, err
+		}
 	}
 	if err := value.Validate(); err != nil {
 		return storage.Settings{}, err

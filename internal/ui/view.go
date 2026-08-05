@@ -16,8 +16,7 @@ import (
 )
 
 const (
-	fullLogoMinimumWidth = 92
-	maximumSuggestions   = 5
+	maximumSuggestions = 5
 
 	// Fallbacks for the frames rendered before the first tea.WindowSizeMsg.
 	defaultTerminalWidth  = 80
@@ -131,7 +130,7 @@ func (model *Model) header(width int) string {
 	queries := model.displayedQueryTotal()
 
 	logo := compactLogo
-	if width >= fullLogoMinimumWidth {
+	if width >= output.WidthFullLogo {
 		logo = fullLogo
 	}
 	contentWidth := max(1, output.ContentWidth(output.HeaderCardStyle, width))
@@ -141,9 +140,9 @@ func (model *Model) header(width int) string {
 	network := fmt.Sprintf("%s @ %s", valueOr(snapshot.Adapter, "unknown"), valueOr(snapshot.ListenAddr, "not bound"))
 	probe := snapshot.Settings.LatencyCheckDomain + snapshot.Settings.LatencyCheckPath
 	lines := []string{
-		renderInformationCell(informationItem{label: "Endpoint", value: snapshot.Endpoint}, infoWidth, 10),
-		renderInformationCell(informationItem{label: "Network", value: network}, infoWidth, 10),
-		renderInformationCell(informationItem{label: "Probe", value: probe}, infoWidth, 10),
+		renderInformationCell(informationItem{label: "Endpoint", value: snapshot.Endpoint}, infoWidth, output.HeaderRowGrid.LabelWidth),
+		renderInformationCell(informationItem{label: "Network", value: network}, infoWidth, output.HeaderRowGrid.LabelWidth),
+		renderInformationCell(informationItem{label: "Probe", value: probe}, infoWidth, output.HeaderRowGrid.LabelWidth),
 	}
 	lines = append(lines, renderInformationGrid([]informationItem{
 		{
@@ -154,11 +153,11 @@ func (model *Model) header(width int) string {
 			},
 		},
 		{label: "Queries", value: fmt.Sprintf("%d", queries)},
-	}, infoWidth, 19, 2, 10)...)
+	}, infoWidth, output.HeaderGrid)...)
 	lines = append(lines, renderInformationGrid([]informationItem{
 		{label: "Latency", value: latency},
 		{label: "DNS route", value: snapshot.DNSState.String()},
-	}, infoWidth, 19, 2, 10)...)
+	}, infoWidth, output.HeaderGrid)...)
 	info := strings.Join(lines, "\n")
 	return output.RenderHeader(width, logo, info)
 }
@@ -239,7 +238,7 @@ func (model *Model) runtimeDetailView(width int) string {
 		{label: "Interval", value: intervalLabel(snapshot.Settings.LatencyInterval)},
 	}
 	innerWidth := max(1, output.ContentWidth(output.DetailBarStyle, width))
-	lines := renderInformationGrid(details, innerWidth, 20, 3, 10)
+	lines := renderInformationGrid(details, innerWidth, output.DetailGrid)
 	return output.DetailBar(width).Render(strings.Join(lines, "\n"))
 }
 
@@ -359,12 +358,15 @@ func (model *Model) helpView(width int) string {
 }
 
 func (model *Model) settingsView(width int) string {
-	labels := [...]string{"DoH endpoint", "Latency interval", "Latency-check domain", "Latency API path"}
 	innerWidth := max(1, output.ContentWidth(output.SettingsStyle, width))
 	lines := []string{output.SectionTitleStyle.Render("SETTINGS"), ""}
-	for index, label := range labels {
-		value := model.settings.fields[index]
-		lines = append(lines, renderSettingsField(label, value, index == model.settings.active, innerWidth)...)
+	for index, field := range settingsFields {
+		if index >= len(model.settings.values) {
+			break
+		}
+		lines = append(lines, renderSettingsField(
+			field.label, model.settings.values[index],
+			index == model.settings.active, innerWidth)...)
 	}
 	lines = append(lines, "", output.MutedStyle.Render(clip(
 		"Values are validated before they reach the running proxy.", innerWidth,
@@ -379,8 +381,7 @@ func renderSettingsField(label string, value textBuffer, active bool, width int)
 		marker = output.CommandPromptStyle.Render(">")
 	}
 
-	const inlineFieldMinimumWidth = 42
-	if width < inlineFieldMinimumWidth {
+	if width < output.WidthInlineField {
 		indentWidth := min(width, 1+output.GridColumnGap)
 		labelWidth := max(1, width-indentWidth)
 		labelLine := output.JoinGridColumns(marker, fit(label+":", labelWidth))
@@ -440,66 +441,110 @@ func (model *Model) helpModalView(width int) string {
 	return output.Modal(width).Render(strings.Join(lines, "\n"))
 }
 
-type logLayout struct {
-	headings []string
-	widths   []int
+// logColumn is one query-log column. Exactly one column is flexible and
+// absorbs whatever width the fixed columns leave.
+type logColumn struct {
+	heading  string
+	width    int
+	flexible bool
 }
 
+type logLayout struct {
+	columns []logColumn
+	widths  []int
+}
+
+// queryLogLayout reveals more of each query as the terminal grows: latency at
+// WidthLatency, the client address at WidthClient, and payload sizes at
+// WidthDetailed. Below WidthLatency the remaining columns tighten so the domain
+// keeps as much room as possible.
 func queryLogLayout(width int) logLayout {
-	contentWidth := max(1, output.ContentWidth(output.LogRowStyle, width))
-	var headings []string
-	var widths []int
-	switch {
-	case width >= 124:
-		headings = []string{"TIME", "TYPE", "DOMAIN", "STATUS", "LATENCY", "CLIENT", "REQ/RESP"}
-		widths = []int{8, 7, 1, 9, 8, 20, 13}
-	case width >= 86:
-		headings = []string{"TIME", "TYPE", "DOMAIN", "STATUS", "LATENCY", "CLIENT"}
-		widths = []int{8, 7, 1, 9, 8, 18}
-	case width >= 62:
-		headings = []string{"TIME", "TYPE", "DOMAIN", "STATUS", "LATENCY"}
-		widths = []int{8, 7, 1, 9, 8}
-	default:
-		headings = []string{"TIME", "TYPE", "DOMAIN", "STATUS"}
-		widths = []int{8, 6, 1, 8}
+	columns := []logColumn{
+		{heading: "TIME", width: 8},
+		{heading: "TYPE", width: 7},
+		{heading: "DOMAIN", flexible: true},
+		{heading: "STATUS", width: 9},
 	}
-	fixed := output.GridColumnGap * (len(widths) - 1)
-	for index, columnWidth := range widths {
-		if index != 2 {
-			fixed += columnWidth
+	switch {
+	case width >= output.WidthDetailed:
+		columns = append(columns,
+			logColumn{heading: "LATENCY", width: 8},
+			logColumn{heading: "CLIENT", width: 20},
+			logColumn{heading: "REQ/RESP", width: 13})
+	case width >= output.WidthClient:
+		columns = append(columns,
+			logColumn{heading: "LATENCY", width: 8},
+			logColumn{heading: "CLIENT", width: 18})
+	case width >= output.WidthLatency:
+		columns = append(columns, logColumn{heading: "LATENCY", width: 8})
+	default:
+		columns[1].width = 6
+		columns[3].width = 8
+	}
+
+	contentWidth := max(1, output.ContentWidth(output.LogRowStyle, width))
+	fixed := output.GridColumnGap * (len(columns) - 1)
+	for _, column := range columns {
+		fixed += column.width
+	}
+	widths := make([]int, len(columns))
+	for index, column := range columns {
+		widths[index] = column.width
+		if column.flexible {
+			widths[index] = max(1, contentWidth-fixed)
 		}
 	}
-	widths[2] = max(1, contentWidth-fixed)
-	return logLayout{headings: headings, widths: widths}
+	return logLayout{columns: columns, widths: widths}
+}
+
+func (layout logLayout) headings() []string {
+	headings := make([]string, len(layout.columns))
+	for index, column := range layout.columns {
+		headings[index] = column.heading
+	}
+	return headings
 }
 
 func (model *Model) logHeader(width int) string {
 	layout := queryLogLayout(width)
-	return formatColumns(layout.headings, layout.widths)
+	return formatColumns(layout.headings(), layout.widths)
 }
 
 func (model *Model) logRow(width int, event dns.QueryEvent) string {
 	layout := queryLogLayout(width)
-	duration := "-"
-	if event.Duration > 0 {
-		duration = fmt.Sprintf("%dms", event.Duration.Milliseconds())
-	}
-	values := []string{
-		event.Time.Local().Format("15:04:05"),
-		event.Type,
-		event.Domain,
-		queryStatusLabel(event),
-	}
-	if len(layout.headings) >= 5 {
-		values = append(values, duration)
-	}
-	if len(layout.headings) >= 6 {
-		values = append(values, event.Client)
-	}
-	if len(layout.headings) >= 7 {
-		values = append(values, fmt.Sprintf("%s/%s", compactBytes(uint64(max(0, event.RequestSize))), compactBytes(uint64(max(0, event.ResponseSize)))))
+	values := make([]string, 0, len(layout.columns))
+	for _, column := range layout.columns {
+		values = append(values, logCellValue(column.heading, event))
 	}
 	return formatColumns(values, layout.widths)
+}
+
+// logCellValue keeps the rendered value tied to its heading, so adding or
+// reordering a column cannot silently shift the data under the headings.
+func logCellValue(heading string, event dns.QueryEvent) string {
+	switch heading {
+	case "TIME":
+		return event.Time.Local().Format("15:04:05")
+	case "TYPE":
+		return event.Type
+	case "DOMAIN":
+		return event.Domain
+	case "STATUS":
+		return string(event.Outcome())
+	case "LATENCY":
+		if event.Duration <= 0 {
+			return "-"
+		}
+		return fmt.Sprintf("%dms", event.Duration.Milliseconds())
+	case "CLIENT":
+		return event.Client
+	case "REQ/RESP":
+		return fmt.Sprintf("%s/%s",
+			formatBytes(uint64(max(0, event.RequestSize)), true),
+			formatBytes(uint64(max(0, event.ResponseSize)), true))
+	default:
+		return ""
+	}
 }
 
 func formatColumns(values []string, widths []int) string {
@@ -512,22 +557,6 @@ func formatColumns(values []string, widths []int) string {
 		columns = append(columns, fit(value, width))
 	}
 	return output.JoinGridColumns(columns...)
-}
-
-func queryStatusLabel(event dns.QueryEvent) string {
-	switch event.Status {
-	case dns.QuerySuccess:
-		if event.RCode != nil && (*event.RCode == 3 || *event.RCode == 5) {
-			return "BLOCKED"
-		}
-		return "PASSED"
-	case dns.QueryPending:
-		return "PENDING"
-	case dns.QueryDropped:
-		return "DROPPED"
-	default:
-		return "ERROR"
-	}
 }
 
 func (model *Model) statusView(screen frame) string {
@@ -584,7 +613,7 @@ func (model *Model) statusLines(width int) []string {
 		{label: "Shell", value: platform.CurrentShell()},
 		{label: "Build", value: version.String()},
 	}
-	lines = appendStatusSection(lines, "RUNTIME", renderInformationGrid(runtimeItems, innerWidth, 34, 2, 17))
+	lines = appendStatusSection(lines, "RUNTIME", renderInformationGrid(runtimeItems, innerWidth, output.RuntimeGrid))
 
 	usageItems := []informationItem{
 		{label: "Queries", value: fmt.Sprintf("%d", stats.Received)},
@@ -595,13 +624,13 @@ func (model *Model) statusLines(width int) []string {
 		{label: "BLOCKED", value: fmt.Sprintf("%d", blocked)},
 		{label: "FAILED", value: fmt.Sprintf("%d", stats.Failed)},
 		{label: "DROPPED", value: fmt.Sprintf("%d", stats.Dropped)},
-		{label: "Request traffic", value: formatBytes(model.usage.requestBytes)},
-		{label: "Response traffic", value: formatBytes(model.usage.responseBytes)},
-		{label: "Total traffic", value: formatBytes(model.usage.requestBytes + model.usage.responseBytes)},
+		{label: "Request traffic", value: formatBytes(model.usage.requestBytes, false)},
+		{label: "Response traffic", value: formatBytes(model.usage.responseBytes, false)},
+		{label: "Total traffic", value: formatBytes(model.usage.requestBytes+model.usage.responseBytes, false)},
 		{label: "Average latency", value: durationOrDash(avgLatency)},
 		{label: "Detailed events", value: fmt.Sprintf("%d", model.usage.queries)},
 	}
-	lines = appendStatusSection(lines, "USAGE SINCE LAST CLEAR", renderInformationGrid(usageItems, innerWidth, 25, 4, 17))
+	lines = appendStatusSection(lines, "USAGE SINCE LAST CLEAR", renderInformationGrid(usageItems, innerWidth, output.UsageGrid))
 
 	typeMetrics := metricsFromMap(model.usage.byType, 0)
 	lines = appendStatusSection(lines, "QUERY TYPES", chartBodyLines(typeMetrics, innerWidth))
@@ -682,12 +711,9 @@ func appendStatusSection(lines []string, title string, body []string) []string {
 	return append(lines, body...)
 }
 
-func renderInformationGrid(
-	items []informationItem,
-	width, minColumnWidth, maxColumns, labelWidth int,
-) []string {
+func renderInformationGrid(items []informationItem, width int, preset output.GridPreset) []string {
 	width = max(1, width)
-	columns := output.ResponsiveGridColumns(width, minColumnWidth, maxColumns)
+	columns := output.ResponsiveGridColumns(width, preset.MinColumnWidth, preset.MaxColumns)
 	if len(items) == 0 {
 		return []string{strings.Repeat(" ", width)}
 	}
@@ -700,7 +726,7 @@ func renderInformationGrid(
 				cells[column] = strings.Repeat(" ", columnWidth)
 				continue
 			}
-			cells[column] = renderInformationCell(items[index], columnWidth, labelWidth)
+			cells[column] = renderInformationCell(items[index], columnWidth, preset.LabelWidth)
 		}
 		lines = append(lines, output.JoinGridColumns(cells...))
 	}
@@ -856,28 +882,36 @@ func fitBlock(value string, width, height int) string {
 	return strings.Join(lines, "\n")
 }
 
-func compactBytes(value uint64) string {
-	switch {
-	case value < 1024:
-		return fmt.Sprintf("%dB", value)
-	case value < 1024*1024:
-		return fmt.Sprintf("%.1fK", float64(value)/1024)
-	default:
-		return fmt.Sprintf("%.1fM", float64(value)/(1024*1024))
-	}
+// byteUnits are binary multiples paired with their full and compact suffixes.
+var byteUnits = []struct {
+	limit   uint64
+	divisor float64
+	full    string
+	compact string
+}{
+	{limit: 1 << 10, divisor: 1, full: "B", compact: "B"},
+	{limit: 1 << 20, divisor: 1 << 10, full: "KiB", compact: "K"},
+	{limit: 1 << 30, divisor: 1 << 20, full: "MiB", compact: "M"},
+	{limit: 0, divisor: 1 << 30, full: "GiB", compact: "G"},
 }
 
-func formatBytes(value uint64) string {
-	switch {
-	case value < 1024:
-		return fmt.Sprintf("%d B", value)
-	case value < 1024*1024:
-		return fmt.Sprintf("%.1f KiB", float64(value)/1024)
-	case value < 1024*1024*1024:
-		return fmt.Sprintf("%.1f MiB", float64(value)/(1024*1024))
-	default:
-		return fmt.Sprintf("%.1f GiB", float64(value)/(1024*1024*1024))
+// formatBytes renders a byte count in binary units. compact drops the space and
+// shortens the suffix for width-constrained table cells.
+func formatBytes(value uint64, compact bool) string {
+	for _, unit := range byteUnits {
+		if unit.limit != 0 && value >= unit.limit {
+			continue
+		}
+		suffix, separator := unit.full, " "
+		if compact {
+			suffix, separator = unit.compact, ""
+		}
+		if unit.divisor == 1 {
+			return fmt.Sprintf("%d%s%s", value, separator, suffix)
+		}
+		return fmt.Sprintf("%.1f%s%s", float64(value)/unit.divisor, separator, suffix)
 	}
+	return fmt.Sprintf("%d", value)
 }
 
 func compactDuration(value time.Duration) string {
