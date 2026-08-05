@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"netsieve/internal/config"
+	"netsieve/internal/dns"
 	"netsieve/internal/storage"
 )
 
@@ -21,6 +22,7 @@ const (
 	flagLatencyPath     = "latency-path"
 	flagSettings        = "settings"
 	flagListen          = "listen"
+	flagBootstrap       = "bootstrap-dns"
 	flagVersion         = "version"
 )
 
@@ -34,6 +36,7 @@ type options struct {
 	latencyPath     string
 	settingsPath    string
 	listenAddr      string
+	bootstrapDNS    string
 	showVersion     bool
 
 	explicit map[string]bool
@@ -61,6 +64,7 @@ func parseOptions(args []string, stderr io.Writer) (options, error) {
 	flags.StringVar(&result.latencyPath, flagLatencyPath, result.latencyPath, "HTTP API path used by endpoint latency checks")
 	flags.StringVar(&result.settingsPath, flagSettings, "", "settings JSON path (default: platform user configuration)")
 	flags.StringVar(&result.listenAddr, flagListen, result.listenAddr, "comma-separated local DNS listen addresses")
+	flags.StringVar(&result.bootstrapDNS, flagBootstrap, "", "comma-separated plain-UDP resolvers used to reach the DoH endpoint")
 	flags.BoolVar(&result.showVersion, flagVersion, false, "print build version and exit")
 
 	if err := flags.Parse(args); err != nil {
@@ -126,22 +130,37 @@ func settingsStore(opts options, lookup func(string) (string, bool)) (*storage.S
 	return storage.DefaultStoreWithLookup(lookup)
 }
 
-// applyEnvironmentOptions resolves the listen address, which is deliberately not
-// persisted: it is a per-run deployment detail rather than a user preference.
+// applyEnvironmentOptions resolves the listen address and bootstrap resolvers,
+// which are deliberately not persisted: they are per-run deployment details
+// rather than user preferences.
 func applyEnvironmentOptions(opts options, lookup func(string) (string, bool)) options {
-	if opts.isSet(flagListen) {
-		return opts
-	}
-	opts.listenAddr = config.DefaultListenAddr
 	if lookup == nil {
-		return opts
+		lookup = func(string) (string, bool) { return "", false }
 	}
-	if value, configured := lookup(config.EnvListenAddr); configured {
-		if trimmed := strings.TrimSpace(value); trimmed != "" {
-			opts.listenAddr = trimmed
+	if !opts.isSet(flagListen) {
+		opts.listenAddr = config.DefaultListenAddr
+		if value, configured := lookup(config.EnvListenAddr); configured {
+			if trimmed := strings.TrimSpace(value); trimmed != "" {
+				opts.listenAddr = trimmed
+			}
+		}
+	}
+	if !opts.isSet(flagBootstrap) {
+		opts.bootstrapDNS = ""
+		if value, configured := lookup(config.EnvBootstrapDNS); configured {
+			opts.bootstrapDNS = strings.TrimSpace(value)
 		}
 	}
 	return opts
+}
+
+// bootstrapServers returns the configured plain-UDP resolvers, or nil to select
+// the built-in defaults.
+func (o options) bootstrapServers() []string {
+	if strings.TrimSpace(o.bootstrapDNS) == "" {
+		return nil
+	}
+	return dns.ParseServerList(o.bootstrapDNS)
 }
 
 // layeredEnvironment reads from the process environment first and falls back to

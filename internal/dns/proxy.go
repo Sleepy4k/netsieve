@@ -2,6 +2,7 @@ package dns
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -14,8 +15,8 @@ import (
 	"syscall"
 	"time"
 
+	"netsieve/internal/blocklist"
 	"netsieve/internal/config"
-	"netsieve/pkg/platform"
 )
 
 // Proxy receives local UDP DNS queries and forwards them to one pinned
@@ -25,6 +26,9 @@ type Proxy struct {
 	listenAddr    string
 	latencyDomain string
 	latencyPath   string
+	bootstrap     *net.Resolver
+	filter        Filter
+	cache         *cache
 
 	clientMu      sync.Mutex
 	client        *http.Client
@@ -44,6 +48,7 @@ type Proxy struct {
 type proxyCounters struct {
 	received  atomic.Uint64
 	succeeded atomic.Uint64
+	blocked   atomic.Uint64
 	failed    atomic.Uint64
 	dropped   atomic.Uint64
 }
@@ -51,7 +56,7 @@ type proxyCounters struct {
 type proxyRun struct {
 	ctx          context.Context
 	cancel       context.CancelFunc
-	connection   *net.UDPConn
+	listeners    *boundListeners
 	slots        chan struct{}
 	listenerDone chan struct{}
 	workers      sync.WaitGroup
@@ -61,36 +66,87 @@ type proxyRun struct {
 	done         chan struct{}
 }
 
-// NewProxy returns a stopped proxy. An empty argument selects the related
-// runtime default. latencyDomain must identify a real host, not the DNS root.
-func NewProxy(endpoint, listenAddr, latencyDomain string) *Proxy {
-	return NewProxyWithLatency(endpoint, listenAddr, latencyDomain, config.DefaultLatencyCheckPath)
+// trackWorker registers a goroutine that must finish before the run is
+// considered stopped. It reports false once the run has stopped accepting, so a
+// caller knows to abandon the work rather than start it.
+func (run *proxyRun) trackWorker() bool {
+	run.workersMu.Lock()
+	defer run.workersMu.Unlock()
+	if !run.accepting {
+		return false
+	}
+	run.workers.Add(1)
+	return true
 }
 
-// NewProxyWithLatency returns a stopped proxy with an explicit HTTP health
-// target. The health target is intentionally separate from the RFC 8484 DoH
-// endpoint so latency checks never generate DNS queries or root lookups.
-func NewProxyWithLatency(endpoint, listenAddr, latencyDomain, latencyPath string) *Proxy {
-	if endpoint == "" {
-		endpoint = config.DefaultDoHURL
+// Filter decides whether a query is answered locally instead of forwarded. It
+// is satisfied by *blocklist.Engine; the interface keeps internal/dns free of a
+// dependency on the rule syntaxes.
+type Filter interface {
+	Match(domain string) blocklist.Decision
+	Mode() blocklist.Mode
+	Enabled() bool
+}
+
+// Options configures a Proxy. Empty fields select the matching runtime default.
+type Options struct {
+	// Endpoint is the RFC 8484 DNS-over-HTTPS endpoint.
+	Endpoint string
+	// ListenAddr is a comma-separated list of local listen addresses.
+	ListenAddr string
+	// LatencyDomain and LatencyPath address the HTTP health probe. They are
+	// deliberately separate from Endpoint so latency checks never generate DNS
+	// questions, and in particular never query the DNS root.
+	LatencyDomain string
+	LatencyPath   string
+	// BootstrapServers resolve Endpoint when the system resolver cannot.
+	BootstrapServers []string
+	// Filter, when set, is consulted before a query is forwarded.
+	Filter Filter
+	// CacheEntries bounds the response cache; zero selects the default and a
+	// negative value disables caching.
+	CacheEntries int
+}
+
+func (options Options) withDefaults() Options {
+	if options.Endpoint == "" {
+		options.Endpoint = config.DefaultDoHURL
 	}
-	if listenAddr == "" {
-		listenAddr = config.DefaultListenAddr
+	if options.ListenAddr == "" {
+		options.ListenAddr = config.DefaultListenAddr
 	}
-	if latencyDomain == "" {
-		latencyDomain = config.DefaultLatencyCheckDomain
+	if options.LatencyDomain == "" {
+		options.LatencyDomain = config.DefaultLatencyCheckDomain
 	}
-	if latencyPath == "" {
-		latencyPath = config.DefaultLatencyCheckPath
+	if options.LatencyPath == "" {
+		options.LatencyPath = config.DefaultLatencyCheckPath
 	}
-	return &Proxy{
-		endpoint:      endpoint,
-		listenAddr:    listenAddr,
-		latencyDomain: latencyDomain,
-		latencyPath:   latencyPath,
+	if len(options.BootstrapServers) == 0 {
+		options.BootstrapServers = config.DefaultBootstrapServers()
+	}
+	if options.CacheEntries == 0 {
+		options.CacheEntries = config.DefaultCacheEntries
+	}
+	return options
+}
+
+// NewProxy returns a stopped proxy. Construct a new Proxy to change endpoints.
+func NewProxy(options Options) *Proxy {
+	options = options.withDefaults()
+	proxy := &Proxy{
+		endpoint:      options.Endpoint,
+		listenAddr:    options.ListenAddr,
+		latencyDomain: options.LatencyDomain,
+		latencyPath:   options.LatencyPath,
+		bootstrap:     NewBootstrapResolver(options.BootstrapServers),
+		filter:        options.Filter,
 		events:        make(chan QueryEvent, config.MaxEventBuffer),
 		errors:        make(chan error, 4),
 	}
+	if options.CacheEntries > 0 {
+		proxy.cache = newCache(options.CacheEntries)
+	}
+	return proxy
 }
 
 // transports is one generation of pinned upstream clients.
@@ -112,7 +168,7 @@ func (set transports) closeIdle() {
 // pair so a half-configured proxy is never installed: if the latency client
 // cannot be prepared, the DoH client is discarded with it.
 func (p *Proxy) buildTransports(ctx context.Context) (transports, error) {
-	doh, err := newDoHClient(ctx, p.endpoint, config.DefaultTimeout)
+	doh, err := newDoHClient(ctx, p.endpoint, config.DefaultTimeout, p.bootstrap)
 	if err != nil {
 		return transports{}, err
 	}
@@ -121,7 +177,7 @@ func (p *Proxy) buildTransports(ctx context.Context) (transports, error) {
 		doh.CloseIdleConnections()
 		return transports{}, err
 	}
-	latency, err := newDoHClient(ctx, probeURL, config.HealthCheckTimeout)
+	latency, err := newDoHClient(ctx, probeURL, config.HealthCheckTimeout, p.bootstrap)
 	if err != nil {
 		doh.CloseIdleConnections()
 		return transports{}, fmt.Errorf("prepare latency endpoint: %w", err)
@@ -215,25 +271,21 @@ func (p *Proxy) Start() error {
 			continue
 		}
 
-		address, err := net.ResolveUDPAddr("udp", p.listenAddr)
+		addresses, err := parseListenAddresses(p.listenAddr)
 		if err != nil {
 			p.lifecycleMu.Unlock()
-			return fmt.Errorf("resolve DNS listen address: %w", err)
+			return err
 		}
-		connection, err := net.ListenUDP("udp", address)
+		listeners, err := bind(addresses)
 		if err != nil {
 			p.lifecycleMu.Unlock()
-			if platform.IsPermissionError(err) {
-				return fmt.Errorf("listen for DNS queries on %s: %w (binding a port below 1024 needs elevated privileges; %s)",
-					p.listenAddr, err, platform.ElevationHint())
-			}
-			return fmt.Errorf("listen for DNS queries on %s: %w", p.listenAddr, err)
+			return fmt.Errorf("listen for DNS queries: %w", err)
 		}
 		ctx, cancelRun := context.WithCancel(context.Background())
 		run := &proxyRun{
 			ctx:          ctx,
 			cancel:       cancelRun,
-			connection:   connection,
+			listeners:    listeners,
 			slots:        make(chan struct{}, config.MaxConcurrentQueries),
 			listenerDone: make(chan struct{}),
 			done:         make(chan struct{}),
@@ -243,6 +295,11 @@ func (p *Proxy) Start() error {
 		p.running.Store(true)
 		p.lifecycleMu.Unlock()
 
+		// A partially bound run still serves DNS. Report what was skipped so the
+		// user learns that, say, IPv6 clients are not being intercepted.
+		for _, skipped := range listeners.skipped {
+			p.emitError(fmt.Errorf("DNS listener not started: %w", skipped))
+		}
 		go p.listen(run)
 		return nil
 	}
@@ -274,7 +331,7 @@ func (p *Proxy) Stop() {
 func (p *Proxy) stopRun(run *proxyRun) {
 	run.stopOnce.Do(func() {
 		run.cancel()
-		_ = run.connection.Close()
+		run.listeners.closeAll()
 		go func() {
 			<-run.listenerDone
 			run.workers.Wait()
@@ -297,8 +354,46 @@ func (p *Proxy) closeIdleClients() {
 	current.closeIdle()
 }
 
+// listen runs every socket's accept loop and returns once they have all
+// stopped. The first unexpected failure is reported; the rest follow from
+// closing the run.
 func (p *Proxy) listen(run *proxyRun) {
-	listenerErr := p.runListenLoop(run)
+	var listenerErr error
+	var listenerMu sync.Mutex
+	var loops sync.WaitGroup
+
+	record := func(err error) {
+		if err == nil {
+			return
+		}
+		listenerMu.Lock()
+		if listenerErr == nil {
+			listenerErr = err
+		}
+		listenerMu.Unlock()
+		// A run is all-or-nothing: losing one socket tears down the rest so the
+		// controller sees a single clean failure rather than a half-listening
+		// proxy. Closing is what unblocks the sibling accept loops; canceling
+		// the context alone does not interrupt a blocked Accept or ReadFromUDP.
+		run.cancel()
+		run.listeners.closeAll()
+	}
+	for _, connection := range run.listeners.udp {
+		loops.Add(1)
+		go func(connection *net.UDPConn) {
+			defer loops.Done()
+			record(p.serveUDP(run, connection))
+		}(connection)
+	}
+	for _, listener := range run.listeners.tcp {
+		loops.Add(1)
+		go func(listener *net.TCPListener) {
+			defer loops.Done()
+			record(p.serveTCP(run, listener))
+		}(listener)
+	}
+	loops.Wait()
+
 	run.workersMu.Lock()
 	run.accepting = false
 	run.workersMu.Unlock()
@@ -326,36 +421,6 @@ func (p *Proxy) listen(run *proxyRun) {
 // permanently broken socket cannot spin the listener in a hot loop.
 const maxConsecutiveReadErrors = 32
 
-func (p *Proxy) runListenLoop(run *proxyRun) error {
-	buffer := make([]byte, config.MaxDNSMessageSize)
-	consecutiveErrors := 0
-	for {
-		n, clientAddress, err := run.connection.ReadFromUDP(buffer)
-		if err != nil {
-			if run.ctx.Err() != nil {
-				return nil
-			}
-			if errors.Is(err, net.ErrClosed) {
-				return err
-			}
-			if !isRecoverableReadError(err) {
-				return err
-			}
-			consecutiveErrors++
-			if consecutiveErrors >= maxConsecutiveReadErrors {
-				return fmt.Errorf("%d consecutive DNS read failures: %w", consecutiveErrors, err)
-			}
-			continue
-		}
-		consecutiveErrors = 0
-		if n == 0 || clientAddress == nil {
-			continue
-		}
-		packet := append([]byte(nil), buffer[:n]...)
-		p.accept(run, packet, clientAddress)
-	}
-}
-
 // isRecoverableReadError reports failures that affect a single datagram rather
 // than the socket itself. net.Error.Temporary is deprecated and reports false
 // for the *net.OpError values returned here, so relying on it turned one bad
@@ -374,7 +439,7 @@ func isRecoverableReadError(err error) bool {
 	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
-func (p *Proxy) accept(run *proxyRun, packet []byte, clientAddress *net.UDPAddr) {
+func (p *Proxy) accept(run *proxyRun, packet []byte, client *clientConn) {
 	now := time.Now()
 	id := p.nextID.Add(1)
 	question, parseErr := firstQuestion(packet)
@@ -388,7 +453,7 @@ func (p *Proxy) accept(run *proxyRun, packet []byte, clientAddress *net.UDPAddr)
 		Time:        now,
 		Domain:      domain,
 		Type:        queryType,
-		Client:      clientAddress.String(),
+		Client:      client.address,
 		Status:      QueryPending,
 		RequestSize: len(packet),
 	}
@@ -396,30 +461,91 @@ func (p *Proxy) accept(run *proxyRun, packet []byte, clientAddress *net.UDPAddr)
 	p.emit(event)
 
 	if parseErr != nil {
-		p.completeWithFailure(run, event, packet, clientAddress, QueryError, parseErr.Error())
+		p.completeWithFailure(event, packet, client, QueryError, parseErr.Error())
 		return
+	}
+
+	// Filtering and cache hits are answered on the listener goroutine: both are
+	// pure in-memory work, so dispatching a worker would cost more than the
+	// answer itself, and neither consumes a concurrency slot.
+	if p.filter != nil {
+		if decision := p.filter.Match(question.name); decision.Blocked {
+			p.completeAsBlocked(event, packet, client, question, decision)
+			return
+		}
+	}
+	if key, ok := keyFor(packet, question); ok && p.cache != nil {
+		if response, hit := p.cache.get(key, packet, now); hit {
+			p.completeFromCache(event, packet, response, client)
+			return
+		}
 	}
 
 	select {
 	case run.slots <- struct{}{}:
-		run.workersMu.Lock()
-		if !run.accepting {
-			run.workersMu.Unlock()
+		if !run.trackWorker() {
 			<-run.slots
-			p.completeWithFailure(run, event, packet, clientAddress, QueryError, "proxy listener is stopping")
+			p.completeWithFailure(event, packet, client, QueryError, "proxy listener is stopping")
 			return
 		}
-		run.workers.Add(1)
-		run.workersMu.Unlock()
 		go func() {
 			defer run.workers.Done()
 			defer func() { <-run.slots }()
-			p.forward(run, packet, clientAddress, event)
+			p.forward(run, packet, client, event)
 		}()
 	default:
-		p.completeWithFailure(run, event, packet, clientAddress, QueryDropped,
+		p.completeWithFailure(event, packet, client, QueryDropped,
 			"proxy is at its concurrent query limit")
 	}
+}
+
+// completeAsBlocked answers a filtered query from local rules. The question is
+// never sent upstream, so a blocked name costs no network round trip and leaks
+// nothing about what the client asked for.
+func (p *Proxy) completeAsBlocked(
+	event QueryEvent,
+	packet []byte,
+	client *clientConn,
+	question dnsQuestion,
+	decision blocklist.Decision,
+) {
+	response := buildBlockedResponse(packet, p.filter.Mode(), question.type_)
+	p.counts.blocked.Add(1)
+	event.Status = QueryBlocked
+	event.Duration = time.Since(event.Time)
+	event.Rule = decision.Rule
+	event.RuleSource = decision.Source
+
+	written, err := client.respond(packet, response)
+	event.ResponseSize = written
+	if err != nil {
+		event.Error = fmt.Sprintf("write blocked DNS response: %v", err)
+	}
+	p.emit(event)
+}
+
+// completeFromCache serves a still-valid response without contacting the
+// upstream.
+func (p *Proxy) completeFromCache(
+	event QueryEvent,
+	packet, response []byte,
+	client *clientConn,
+) {
+	rcode := int(binary.BigEndian.Uint16(response[2:4]) & 0x000f)
+	written, err := client.respond(packet, response)
+	if err != nil {
+		event.ResponseSize = len(response)
+		p.completeWithFailure(event, nil, nil, QueryError,
+			fmt.Sprintf("write cached DNS response: %v", err))
+		return
+	}
+	p.counts.succeeded.Add(1)
+	event.Status = QuerySuccess
+	event.Duration = time.Since(event.Time)
+	event.ResponseSize = written
+	event.RCode = &rcode
+	event.Cached = true
+	p.emit(event)
 }
 
 // completeWithFailure finalizes a failed query in one place: it counts the
@@ -431,10 +557,9 @@ func (p *Proxy) accept(run *proxyRun, packet []byte, clientAddress *net.UDPAddr)
 // Pass a nil packet when no response should be written, for example after the
 // write itself has already failed.
 func (p *Proxy) completeWithFailure(
-	run *proxyRun,
 	event QueryEvent,
 	packet []byte,
-	clientAddress *net.UDPAddr,
+	client *clientConn,
 	status QueryStatus,
 	cause string,
 ) {
@@ -447,8 +572,8 @@ func (p *Proxy) completeWithFailure(
 	event.Status = status
 	event.Duration = time.Since(event.Time)
 	event.Error = cause
-	if packet != nil && clientAddress != nil {
-		responseSize, writeErr := p.writeServerFailure(run, packet, clientAddress)
+	if packet != nil && client != nil {
+		responseSize, writeErr := client.respond(packet, buildServerFailure(packet))
 		event.ResponseSize = responseSize
 		if writeErr != nil {
 			event.Error += "; write DNS error response: " + writeErr.Error()
@@ -471,18 +596,6 @@ func (p *Proxy) emitError(err error) {
 	}
 }
 
-func (p *Proxy) writeServerFailure(run *proxyRun, packet []byte, clientAddress *net.UDPAddr) (int, error) {
-	response := buildServerFailure(packet)
-	if len(response) == 0 {
-		return 0, nil
-	}
-	_, err := run.connection.WriteToUDP(response, clientAddress)
-	if err != nil {
-		return 0, err
-	}
-	return len(response), nil
-}
-
 // Events returns a stable, process-lifetime stream. Delivery never blocks DNS
 // forwarding; consumers should drain it continuously while displaying logs.
 func (p *Proxy) Events() <-chan QueryEvent { return p.events }
@@ -497,8 +610,10 @@ func (p *Proxy) Stats() Stats {
 	return Stats{
 		Received:  p.counts.received.Load(),
 		Succeeded: p.counts.succeeded.Load(),
+		Blocked:   p.counts.blocked.Load(),
 		Failed:    p.counts.failed.Load(),
 		Dropped:   p.counts.dropped.Load(),
+		Cache:     p.cache.stats(),
 	}
 }
 
@@ -509,9 +624,9 @@ func (p *Proxy) IsRunning() bool { return p.running.Load() }
 func (p *Proxy) Addr() *net.UDPAddr {
 	p.lifecycleMu.Lock()
 	defer p.lifecycleMu.Unlock()
-	if p.run == nil {
+	if p.run == nil || len(p.run.listeners.udp) == 0 {
 		return nil
 	}
-	address, _ := p.run.connection.LocalAddr().(*net.UDPAddr)
+	address, _ := p.run.listeners.udp[0].LocalAddr().(*net.UDPAddr)
 	return copyUDPAddr(address)
 }

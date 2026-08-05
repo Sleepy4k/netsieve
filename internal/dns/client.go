@@ -11,9 +11,11 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"netsieve/internal/config"
 )
 
-func newDoHClient(ctx context.Context, endpoint string, timeout time.Duration) (*http.Client, error) {
+func newDoHClient(ctx context.Context, endpoint string, timeout time.Duration, bootstrap *net.Resolver) (*http.Client, error) {
 	parsed, err := url.Parse(endpoint)
 	if err != nil {
 		return nil, fmt.Errorf("invalid DoH endpoint: %w", err)
@@ -37,7 +39,7 @@ func newDoHClient(ctx context.Context, endpoint string, timeout time.Duration) (
 			port = "80"
 		}
 	}
-	ips, err := resolveEndpoint(ctx, host)
+	ips, err := resolveEndpoint(ctx, host, bootstrap)
 	if err != nil {
 		return nil, fmt.Errorf("resolve DoH endpoint %q: %w", host, err)
 	}
@@ -107,11 +109,34 @@ func defaultTransport() *http.Transport {
 	return (&http.Transport{}).Clone()
 }
 
-func resolveEndpoint(ctx context.Context, host string) ([]net.IP, error) {
+// resolveEndpoint pins the endpoint's current addresses. It prefers the system
+// resolver and falls back to the bootstrap servers, because the system resolver
+// may be NetSieve's own listener — either the one about to start, or a stale
+// loopback entry left behind by an interrupted run.
+func resolveEndpoint(ctx context.Context, host string, bootstrap *net.Resolver) ([]net.IP, error) {
 	if ip := net.ParseIP(host); ip != nil {
 		return []net.IP{ip}, nil
 	}
-	addresses, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	ips, systemErr := lookupIPs(ctx, net.DefaultResolver, host)
+	if systemErr == nil {
+		return ips, nil
+	}
+	if bootstrap == nil {
+		return nil, systemErr
+	}
+
+	bootstrapCtx, cancel := context.WithTimeout(ctx, config.BootstrapTimeout)
+	defer cancel()
+	ips, bootstrapErr := lookupIPs(bootstrapCtx, bootstrap, host)
+	if bootstrapErr != nil {
+		return nil, fmt.Errorf("system resolver and bootstrap resolver both failed: %w",
+			errors.Join(systemErr, bootstrapErr))
+	}
+	return ips, nil
+}
+
+func lookupIPs(ctx context.Context, resolver *net.Resolver, host string) ([]net.IP, error) {
+	addresses, err := resolver.LookupIPAddr(ctx, host)
 	if err != nil {
 		return nil, err
 	}

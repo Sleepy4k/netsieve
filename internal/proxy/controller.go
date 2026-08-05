@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"netsieve/internal/blocklist"
 	"netsieve/internal/config"
 	"netsieve/internal/dns"
 	"netsieve/internal/storage"
@@ -57,7 +58,7 @@ type dnsManager interface {
 	State() State
 }
 
-type proxyFactory func(endpoint, listenAddr, latencyDomain, latencyPath string) proxy
+type proxyFactory func(dns.Options) proxy
 
 // Config contains the runtime dependencies and initial settings.
 type Config struct {
@@ -65,6 +66,9 @@ type Config struct {
 	Store      SettingsStore
 	ListenAddr string
 	Adapter    string
+	// BootstrapServers resolve the DoH endpoint and remote blocklist sources
+	// when the system resolver cannot. Empty selects the built-in defaults.
+	BootstrapServers []string
 }
 
 // Controller serializes lifecycle changes and exposes a stable event stream
@@ -81,6 +85,13 @@ type Controller struct {
 	manager    dnsManager
 	newProxy   proxyFactory
 	newManager func(string) dnsManager
+	filter     *blocklist.Engine
+
+	bootstrapServers []string
+
+	blocklistCancel context.CancelFunc
+	blocklistWG     sync.WaitGroup
+	blocklistWake   chan struct{}
 
 	connected  bool
 	shutdown   bool
@@ -130,12 +141,19 @@ func New(runtime Config) (*Controller, error) {
 		adapter = platform.PrimaryAdapter()
 	}
 
-	newProxy := func(endpoint, listen, latencyDomain, latencyPath string) proxy {
-		return dns.NewProxyWithLatency(endpoint, listen, latencyDomain, latencyPath)
+	bootstrap := runtime.BootstrapServers
+	if len(bootstrap) == 0 {
+		bootstrap = config.DefaultBootstrapServers()
+	}
+	newProxy := func(options dns.Options) proxy {
+		options.BootstrapServers = bootstrap
+		return dns.NewProxy(options)
 	}
 	controller := newController(runtime.Settings, runtime.Store, listenAddr, adapter,
 		newProxy, NewManager(adapter))
+	controller.bootstrapServers = bootstrap
 	controller.startAdapterWatcher()
+	controller.startBlocklistRefresher()
 	return controller, nil
 }
 
@@ -154,14 +172,30 @@ func newController(
 		manager:    manager,
 		newProxy:   newProxy,
 		newManager: func(adapter string) dnsManager { return NewManager(adapter) },
+		filter:     blocklist.New(),
 		events:     make(chan dns.QueryEvent, config.MaxEventBuffer),
 		errors:     make(chan error, 8),
 	}
 	canonical := initial.Normalized()
 	controller.settings = canonical
-	controller.proxy = newProxy(canonical.DoHURL, listenAddr, canonical.LatencyCheckDomain, canonical.LatencyCheckPath)
+	controller.filter.SetEnabled(canonical.Blocking.Enabled)
+	controller.filter.SetMode(canonical.Blocking.Mode)
+	controller.proxy = newProxy(controller.proxyOptions(canonical))
 	controller.relay = controller.startRelay(controller.proxy, 0)
 	return controller
+}
+
+// proxyOptions builds the proxy configuration for one settings generation. The
+// filter is shared across proxy replacements so a rule set survives an endpoint
+// change without being reloaded.
+func (controller *Controller) proxyOptions(settings storage.Settings) dns.Options {
+	return dns.Options{
+		Endpoint:      settings.DoHURL,
+		ListenAddr:    controller.listenAddr,
+		LatencyDomain: settings.LatencyCheckDomain,
+		LatencyPath:   settings.LatencyCheckPath,
+		Filter:        controller.filter,
+	}
 }
 
 // Events returns the controller's stable query event stream.
@@ -290,6 +324,7 @@ func (controller *Controller) Shutdown(ctx context.Context) error {
 		return err
 	}
 	controller.stopAdapterWatcher()
+	controller.stopBlocklistRefresher()
 	controller.stopRelay()
 	return nil
 }
@@ -475,6 +510,7 @@ func (controller *Controller) ApplySettings(ctx context.Context, next storage.Se
 	if !upstreamChanged(previous, next) {
 		return controller.applySettingsInPlace(previous, next)
 	}
+	defer controller.applyBlocking(previous.Blocking, next.Blocking)
 
 	// The pinned upstream changed, so the proxy must be replaced. System DNS is
 	// restored first when it is redirected: the replacement transport has to
@@ -485,7 +521,7 @@ func (controller *Controller) ApplySettings(ctx context.Context, next storage.Se
 		}
 	}
 
-	candidate := controller.newProxy(next.DoHURL, controller.listenAddr, next.LatencyCheckDomain, next.LatencyCheckPath)
+	candidate := controller.newProxy(controller.proxyOptions(next))
 	if !connected {
 		return controller.swapIdleProxy(ctx, current, candidate, next)
 	}
@@ -512,7 +548,18 @@ func (controller *Controller) applySettingsInPlace(previous, next storage.Settin
 		controller.latencyErr = nil
 	}
 	controller.mu.Unlock()
+	controller.applyBlocking(previous.Blocking, next.Blocking)
 	return nil
+}
+
+// applyBlocking pushes filter changes to the engine. Enabled and mode take
+// effect immediately; rule sources are reloaded in the background.
+func (controller *Controller) applyBlocking(previous, next storage.Blocking) {
+	controller.filter.SetEnabled(next.Enabled)
+	controller.filter.SetMode(next.Mode)
+	if blockingChanged(previous, next) {
+		controller.RefreshBlocklist()
+	}
 }
 
 // swapIdleProxy replaces a proxy that is not listening. Nothing is bound, so the

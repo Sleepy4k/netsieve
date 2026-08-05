@@ -95,8 +95,9 @@ func newController(opts options) (*proxy.Controller, error) {
 		return nil, err
 	}
 	return proxy.New(proxy.Config{
-		Settings:   resolved,
-		Store:      store,
-		ListenAddr: opts.listenAddr,
+		Settings:         resolved,
+		Store:            store,
+		ListenAddr:       opts.listenAddr,
+		BootstrapServers: opts.bootstrapServers(),
 	})
 }

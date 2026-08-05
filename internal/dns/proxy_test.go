@@ -35,7 +35,7 @@ func TestProxyForwardsAndEmitsPendingCompletion(t *testing.T) {
 	}))
 	defer server.Close()
 
-	proxy := NewProxy(server.URL, "127.0.0.1:0", "health.example")
+	proxy := NewProxy(Options{Endpoint: server.URL, ListenAddr: "127.0.0.1:0", LatencyDomain: "health.example"})
 	proxy.client = server.Client()
 	if err := proxy.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
@@ -74,7 +74,7 @@ func TestProxyForwardsAndEmitsPendingCompletion(t *testing.T) {
 }
 
 func TestProxyCanRestart(t *testing.T) {
-	proxy := NewProxy("http://127.0.0.1:1/dns-query", "127.0.0.1:0", "example.com")
+	proxy := NewProxy(Options{Endpoint: "http://127.0.0.1:1/dns-query", ListenAddr: "127.0.0.1:0", LatencyDomain: "example.com"})
 	proxy.client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return nil, context.Canceled
 	})}
@@ -96,7 +96,7 @@ func TestProxyCanRestart(t *testing.T) {
 }
 
 func TestFatalListenerExitClearsRunningAndEmitsError(t *testing.T) {
-	proxy := NewProxy("http://127.0.0.1:1/dns-query", "127.0.0.1:0", "example.com")
+	proxy := NewProxy(Options{Endpoint: "http://127.0.0.1:1/dns-query", ListenAddr: "127.0.0.1:0", LatencyDomain: "example.com"})
 	proxy.client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return nil, context.Canceled
 	})}
@@ -107,7 +107,7 @@ func TestFatalListenerExitClearsRunningAndEmitsError(t *testing.T) {
 		t.Fatal(err)
 	}
 	proxy.lifecycleMu.Lock()
-	connection := proxy.run.connection
+	connection := proxy.run.listeners.udp[0]
 	proxy.lifecycleMu.Unlock()
 	if err := connection.Close(); err != nil {
 		t.Fatal(err)
@@ -135,7 +135,7 @@ func TestMeasureLatencyValidatesAPIResponse(t *testing.T) {
 		}, nil
 	})}
 
-	proxy := NewProxy("http://example.test/dns-query", "127.0.0.1:0", "health.example.com")
+	proxy := NewProxy(Options{Endpoint: "http://example.test/dns-query", ListenAddr: "127.0.0.1:0", LatencyDomain: "health.example.com"})
 	proxy.client = client
 	proxy.latencyClient = client
 	if _, err := proxy.MeasureLatency(context.Background()); err == nil {
@@ -153,7 +153,7 @@ func TestMeasureLatencyUsesConfiguredHTTPAPI(t *testing.T) {
 	}))
 	defer server.Close()
 
-	proxy := NewProxyWithLatency(server.URL+"/dns-query", "127.0.0.1:0", "127.0.0.1", "/api/info/login")
+	proxy := NewProxy(Options{Endpoint: server.URL + "/dns-query", ListenAddr: "127.0.0.1:0", LatencyDomain: "127.0.0.1", LatencyPath: "/api/info/login"})
 	latency, err := proxy.MeasureLatency(context.Background())
 	if err != nil || latency <= 0 {
 		t.Fatalf("MeasureLatency = %v, %v", latency, err)
@@ -167,7 +167,7 @@ func TestNewDoHClientSurvivesReplacedDefaultTransport(t *testing.T) {
 	})
 	defer func() { http.DefaultTransport = original }()
 
-	client, err := newDoHClient(context.Background(), "http://127.0.0.1:8053/dns-query", time.Second)
+	client, err := newDoHClient(context.Background(), "http://127.0.0.1:8053/dns-query", time.Second, nil)
 	if err != nil {
 		t.Fatalf("newDoHClient: %v", err)
 	}
@@ -177,7 +177,7 @@ func TestNewDoHClientSurvivesReplacedDefaultTransport(t *testing.T) {
 }
 
 func TestNewDoHClientRejectsRedirects(t *testing.T) {
-	client, err := newDoHClient(context.Background(), "http://127.0.0.1:8053/dns-query", time.Second)
+	client, err := newDoHClient(context.Background(), "http://127.0.0.1:8053/dns-query", time.Second, nil)
 	if err != nil {
 		t.Fatalf("newDoHClient: %v", err)
 	}
@@ -188,7 +188,7 @@ func TestNewDoHClientRejectsRedirects(t *testing.T) {
 }
 
 func TestPrepareRejectsRootHealthDomainBeforeResolution(t *testing.T) {
-	proxy := NewProxy("http://127.0.0.1:8053/dns-query", "127.0.0.1:0", ".")
+	proxy := NewProxy(Options{Endpoint: "http://127.0.0.1:8053/dns-query", ListenAddr: "127.0.0.1:0", LatencyDomain: "."})
 	if err := proxy.Prepare(context.Background()); err == nil {
 		t.Fatal("Prepare accepted the DNS root health domain")
 	}

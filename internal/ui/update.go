@@ -131,6 +131,12 @@ func (model *Model) handleOperationDone(message operationDoneMsg) (tea.Model, te
 		if model.snapshot.Settings.LatencyInterval > 0 {
 			return model, latencyTimer(model.snapshot.Settings.LatencyInterval, model.latencyGeneration)
 		}
+	case "block":
+		model.status = fmt.Sprintf("Blocking %s and its subdomains.", model.pendingRule)
+		model.pendingRule = ""
+	case "allow":
+		model.status = fmt.Sprintf("Allowing %s and its subdomains.", model.pendingRule)
+		model.pendingRule = ""
 	case "shutdown":
 		model.status = "System DNS restored. Netsieve stopped safely."
 	}
@@ -217,7 +223,7 @@ func (model *Model) handleCommandKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return model, nil
 	case tea.KeyEnter:
 		if suggestion, ok := model.commandSuggestion(); ok && strings.TrimSpace(model.command.String()) != suggestion.name {
-			model.command = newTextBuffer(suggestion.name)
+			model.command = newTextBuffer(completionFor(suggestion))
 			return model, nil
 		}
 		command := model.command.String()
@@ -245,7 +251,7 @@ func (model *Model) handleCommandKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 		model.suggestion = 0
 	case tea.KeyTab:
 		if suggestion, ok := model.commandSuggestion(); ok {
-			model.command = newTextBuffer(suggestion.name)
+			model.command = newTextBuffer(completionFor(suggestion))
 		}
 	case tea.KeyUp:
 		model.moveSuggestion(-1)
@@ -253,6 +259,15 @@ func (model *Model) handleCommandKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 		model.moveSuggestion(1)
 	}
 	return model, nil
+}
+
+// completionFor leaves the cursor after a trailing space when the command still
+// needs an argument, so /block completes into a position ready for the domain.
+func completionFor(option commandOption) string {
+	if option.argument == "" {
+		return option.name
+	}
+	return option.name + " "
 }
 
 func (model *Model) handleStatusKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -352,8 +367,19 @@ func (model *Model) moveSuggestion(delta int) {
 }
 
 func (model *Model) executeCommand(raw string) (tea.Model, tea.Cmd) {
-	command := strings.ToLower(strings.TrimSpace(raw))
+	command, argument, _ := strings.Cut(strings.TrimSpace(raw), " ")
+	command = strings.ToLower(command)
+	argument = strings.TrimSpace(argument)
 	switch command {
+	case "/block", "/allow":
+		return model.executeRuleCommand(command, argument)
+	case "/blocklist":
+		model.controller.RefreshBlocklist()
+		model.mode = modeStatus
+		model.statusScroll = 0
+		model.snapshot = model.controller.Snapshot()
+		model.status = "Reloading blocklist sources; the report updates as they finish."
+		return model, nil
 	case "/connect":
 		return model, model.startOperation("connect", model.controller.Connect)
 	case "/disconnect":
@@ -389,6 +415,24 @@ func (model *Model) executeCommand(raw string) (tea.Model, tea.Cmd) {
 	}
 }
 
+// executeRuleCommand handles /block and /allow, which take a domain argument.
+func (model *Model) executeRuleCommand(command, domain string) (tea.Model, tea.Cmd) {
+	if domain == "" {
+		model.err = fmt.Errorf("%s needs a domain, for example %s ads.example.com", command, command)
+		return model, nil
+	}
+	blocking := command == "/block"
+	name := "allow"
+	action := model.controller.Allow
+	if blocking {
+		name, action = "block", model.controller.Block
+	}
+	model.pendingRule = domain
+	return model, model.startOperation(name, func(ctx context.Context) error {
+		return action(ctx, domain)
+	})
+}
+
 func (model *Model) resetPresentation() {
 	model.snapshot = model.controller.Snapshot()
 	model.logs = nil
@@ -402,6 +446,7 @@ func (model *Model) resetPresentation() {
 	model.settings = settingsForm{}
 	model.helpOpen = false
 	model.statusScroll = 0
+	model.pendingRule = ""
 	model.status = ""
 	model.err = nil
 	model.statsBaseline = model.snapshot.Stats

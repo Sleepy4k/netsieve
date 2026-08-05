@@ -14,6 +14,9 @@ const (
 	QuerySuccess QueryStatus = "success"
 	QueryError   QueryStatus = "error"
 	QueryDropped QueryStatus = "dropped"
+	// QueryBlocked means a local rule answered the query. It is distinct from
+	// an upstream filter's NXDOMAIN so the report can separate the two.
+	QueryBlocked QueryStatus = "blocked"
 )
 
 // QueryEvent is an immutable snapshot of one query's state. A query normally
@@ -30,6 +33,13 @@ type QueryEvent struct {
 	RequestSize  int
 	ResponseSize int
 	RCode        *int
+	// Rule and RuleSource are set when a local blocklist rule answered the
+	// query, so a surprising block can be traced back to the entry and the list
+	// that caused it.
+	Rule       string
+	RuleSource string
+	// Cached reports that the answer came from the response cache.
+	Cached bool
 }
 
 // Outcome is the display classification of a query.
@@ -52,6 +62,8 @@ const (
 // either response code is reported as blocked.
 func (event QueryEvent) Outcome() Outcome {
 	switch event.Status {
+	case QueryBlocked:
+		return OutcomeBlocked
 	case QuerySuccess:
 		if event.RCode != nil && (*event.RCode == rcodeNXDomain || *event.RCode == rcodeRefused) {
 			return OutcomeBlocked
@@ -67,13 +79,15 @@ func (event QueryEvent) Outcome() Outcome {
 }
 
 // Stats contains a race-free snapshot of proxy counters. Completion counters
-// are mutually exclusive: each received query ends as succeeded, failed, or
-// dropped.
+// are mutually exclusive: each received query ends as succeeded, blocked,
+// failed, or dropped.
 type Stats struct {
 	Received  uint64
 	Succeeded uint64
+	Blocked   uint64
 	Failed    uint64
 	Dropped   uint64
+	Cache     CacheStats
 }
 
 // Addr returns a defensive copy of address. It is kept here to make it hard

@@ -11,15 +11,23 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
 
+	"netsieve/internal/blocklist"
 	"netsieve/internal/config"
 	"netsieve/pkg/platform"
 )
 
-const CurrentSchemaVersion = 1
+// CurrentSchemaVersion is bumped whenever the persisted shape gains fields.
+// Older files are migrated in UnmarshalJSON rather than rejected, so an upgrade
+// never costs a user their saved configuration.
+const CurrentSchemaVersion = 2
+
+// minimumSchemaVersion is the oldest layout that can still be migrated.
+const minimumSchemaVersion = 1
 
 const (
 	EnvDoHURL          = "NETSIEVE_DOH_URL"
@@ -35,6 +43,18 @@ const (
 	maximumLatencyInterval = 24 * time.Hour
 )
 
+// Blocking configures NetSieve's local DNS filter. Sources are hosts-format,
+// Adblock-syntax, or plain-domain lists; Allow and Deny are the user's own
+// entries, which always take precedence over a downloaded list.
+type Blocking struct {
+	Enabled         bool
+	Mode            blocklist.Mode
+	RefreshInterval time.Duration
+	Sources         []string
+	Allow           []string
+	Deny            []string
+}
+
 // Settings contains user-configurable Netsieve preferences.
 type Settings struct {
 	SchemaVersion      int           `json:"schema_version"`
@@ -42,13 +62,16 @@ type Settings struct {
 	LatencyInterval    time.Duration `json:"-"`
 	LatencyCheckDomain string        `json:"latency_check_domain"`
 	LatencyCheckPath   string        `json:"latency_check_path"`
+	Blocking           Blocking      `json:"-"`
 	// HealthCheckDomain is a compatibility alias. New code should use
 	// LatencyCheckDomain; both values are normalized before validation and
 	// persistence.
 	HealthCheckDomain string `json:"-"`
 }
 
-// Default returns a fresh set of supported defaults.
+// Default returns a fresh set of supported defaults. Filtering is enabled with
+// no sources, so /block works immediately while nothing is blocked until the
+// user says what to block.
 func Default() Settings {
 	return Settings{
 		SchemaVersion:      CurrentSchemaVersion,
@@ -57,6 +80,11 @@ func Default() Settings {
 		LatencyCheckDomain: config.DefaultLatencyCheckDomain,
 		LatencyCheckPath:   config.DefaultLatencyCheckPath,
 		HealthCheckDomain:  config.DefaultLatencyCheckDomain,
+		Blocking: Blocking{
+			Enabled:         true,
+			Mode:            blocklist.DefaultMode,
+			RefreshInterval: config.DefaultBlockRefreshInterval,
+		},
 	}
 }
 
@@ -65,6 +93,9 @@ func (settings Settings) Validate() error {
 	settings = settings.normalized()
 	if settings.SchemaVersion != CurrentSchemaVersion {
 		return fmt.Errorf("unsupported settings schema version %d", settings.SchemaVersion)
+	}
+	if err := settings.Blocking.validate(); err != nil {
+		return fmt.Errorf("blocking: %w", err)
 	}
 	if err := validateDoHURL(settings.DoHURL); err != nil {
 		return fmt.Errorf("doh_url: %w", err)
@@ -85,7 +116,100 @@ func (settings Settings) Validate() error {
 // values resolved to their canonical fields.
 func (settings Settings) Normalized() Settings { return settings.normalized() }
 
+const (
+	minimumBlockRefreshInterval = time.Minute
+	maximumBlockRefreshInterval = 30 * 24 * time.Hour
+)
+
+func (blocking Blocking) validate() error {
+	if _, err := blocklist.ParseMode(string(blocking.Mode)); err != nil {
+		return err
+	}
+	if blocking.RefreshInterval != 0 &&
+		(blocking.RefreshInterval < minimumBlockRefreshInterval || blocking.RefreshInterval > maximumBlockRefreshInterval) {
+		return fmt.Errorf("refresh_interval must be 0 (manual only) or between %s and %s",
+			minimumBlockRefreshInterval, maximumBlockRefreshInterval)
+	}
+	for _, source := range blocking.Sources {
+		if err := validateBlockSource(source); err != nil {
+			return fmt.Errorf("source %q: %w", source, err)
+		}
+	}
+	for _, domain := range append(append([]string(nil), blocking.Allow...), blocking.Deny...) {
+		if err := validateDomain(domain); err != nil {
+			return fmt.Errorf("rule %q: %w", domain, err)
+		}
+	}
+	return nil
+}
+
+func validateBlockSource(source string) error {
+	source = strings.TrimSpace(source)
+	if source == "" {
+		return errors.New("must not be empty")
+	}
+	parsed, err := url.Parse(source)
+	if err != nil {
+		return err
+	}
+	switch parsed.Scheme {
+	case "", "file":
+		return nil
+	case "http", "https":
+		if parsed.Host == "" {
+			return errors.New("URL has no host")
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported scheme %q (want a path, file://, http://, or https://)", parsed.Scheme)
+	}
+}
+
+// normalized fills in the canonical form of every field: compatibility aliases,
+// blocking defaults, and de-duplicated rule lists.
+func (blocking Blocking) normalized() Blocking {
+	if strings.TrimSpace(string(blocking.Mode)) == "" {
+		blocking.Mode = blocklist.DefaultMode
+	}
+	if mode, err := blocklist.ParseMode(string(blocking.Mode)); err == nil {
+		blocking.Mode = mode
+	}
+	blocking.Sources = normalizeList(blocking.Sources, false)
+	blocking.Allow = normalizeList(blocking.Allow, true)
+	blocking.Deny = normalizeList(blocking.Deny, true)
+	return blocking
+}
+
+// normalizeList trims, drops blanks, and removes duplicates while preserving
+// order, so a hand-edited settings file cannot accumulate noise.
+func normalizeList(values []string, lower bool) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(values))
+	result := make([]string, 0, len(values))
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if lower {
+			value = strings.ToLower(strings.TrimSuffix(value, "."))
+		}
+		if value == "" {
+			continue
+		}
+		if _, exists := seen[value]; exists {
+			continue
+		}
+		seen[value] = struct{}{}
+		result = append(result, value)
+	}
+	if len(result) == 0 {
+		return nil
+	}
+	return result
+}
+
 func (settings Settings) normalized() Settings {
+	settings.Blocking = settings.Blocking.normalized()
 	legacyDomain := strings.TrimSpace(settings.HealthCheckDomain)
 	canonicalDomain := strings.TrimSpace(settings.LatencyCheckDomain)
 	if canonicalDomain == "" || (canonicalDomain == config.DefaultLatencyCheckDomain && legacyDomain != "" && legacyDomain != config.DefaultLatencyCheckDomain) {
@@ -169,38 +293,64 @@ func validateDomain(value string) error {
 	return nil
 }
 
+type persistedBlocking struct {
+	Enabled         *bool    `json:"enabled"`
+	Mode            *string  `json:"mode"`
+	RefreshInterval *string  `json:"refresh_interval"`
+	Sources         []string `json:"sources"`
+	Allow           []string `json:"allow"`
+	Deny            []string `json:"deny"`
+}
+
 // MarshalJSON writes durations as human-readable strings such as "5s".
 func (settings Settings) MarshalJSON() ([]byte, error) {
 	type persistedSettings struct {
-		SchemaVersion      int    `json:"schema_version"`
-		DoHURL             string `json:"doh_url"`
-		LatencyInterval    string `json:"latency_interval"`
-		LatencyCheckDomain string `json:"latency_check_domain"`
-		LatencyCheckPath   string `json:"latency_check_path"`
+		SchemaVersion      int               `json:"schema_version"`
+		DoHURL             string            `json:"doh_url"`
+		LatencyInterval    string            `json:"latency_interval"`
+		LatencyCheckDomain string            `json:"latency_check_domain"`
+		LatencyCheckPath   string            `json:"latency_check_path"`
+		Blocking           persistedBlocking `json:"blocking"`
 	}
 	settings = settings.normalized()
+	enabled := settings.Blocking.Enabled
+	mode := string(settings.Blocking.Mode)
+	interval := settings.Blocking.RefreshInterval.String()
 	return json.Marshal(persistedSettings{
 		SchemaVersion:      settings.SchemaVersion,
 		DoHURL:             settings.DoHURL,
 		LatencyInterval:    settings.LatencyInterval.String(),
 		LatencyCheckDomain: settings.LatencyCheckDomain,
 		LatencyCheckPath:   settings.LatencyCheckPath,
+		Blocking: persistedBlocking{
+			Enabled:         &enabled,
+			Mode:            &mode,
+			RefreshInterval: &interval,
+			Sources:         settings.Blocking.Sources,
+			Allow:           settings.Blocking.Allow,
+			Deny:            settings.Blocking.Deny,
+		},
 	})
 }
 
 // UnmarshalJSON reads human-readable duration strings while preserving
 // defaults already present in the receiver for omitted fields.
+//
+// A schema-1 file predates the blocking section. Because every added field has
+// a default, migration is just accepting the older version number and letting
+// the receiver's defaults stand; an upgrade never discards saved configuration.
 func (settings *Settings) UnmarshalJSON(data []byte) error {
 	if settings == nil {
 		return errors.New("cannot unmarshal settings into nil receiver")
 	}
 	type persistedSettings struct {
-		SchemaVersion      *int    `json:"schema_version"`
-		DoHURL             *string `json:"doh_url"`
-		LatencyInterval    *string `json:"latency_interval"`
-		LatencyCheckDomain *string `json:"latency_check_domain"`
-		LatencyCheckPath   *string `json:"latency_check_path"`
-		HealthCheckDomain  *string `json:"health_check_domain"`
+		SchemaVersion      *int               `json:"schema_version"`
+		DoHURL             *string            `json:"doh_url"`
+		LatencyInterval    *string            `json:"latency_interval"`
+		LatencyCheckDomain *string            `json:"latency_check_domain"`
+		LatencyCheckPath   *string            `json:"latency_check_path"`
+		HealthCheckDomain  *string            `json:"health_check_domain"`
+		Blocking           *persistedBlocking `json:"blocking"`
 	}
 
 	var persisted persistedSettings
@@ -214,7 +364,12 @@ func (settings *Settings) UnmarshalJSON(data []byte) error {
 	}
 
 	if persisted.SchemaVersion != nil {
-		settings.SchemaVersion = *persisted.SchemaVersion
+		version := *persisted.SchemaVersion
+		if version < minimumSchemaVersion || version > CurrentSchemaVersion {
+			return fmt.Errorf("unsupported settings schema version %d (this build understands %d through %d)",
+				version, minimumSchemaVersion, CurrentSchemaVersion)
+		}
+		settings.SchemaVersion = CurrentSchemaVersion
 	}
 	if persisted.DoHURL != nil {
 		settings.DoHURL = *persisted.DoHURL
@@ -234,7 +389,42 @@ func (settings *Settings) UnmarshalJSON(data []byte) error {
 	if persisted.LatencyCheckPath != nil {
 		settings.LatencyCheckPath = *persisted.LatencyCheckPath
 	}
+	if persisted.Blocking != nil {
+		if err := settings.Blocking.decode(*persisted.Blocking); err != nil {
+			return fmt.Errorf("blocking: %w", err)
+		}
+	}
 	*settings = settings.normalized()
+	return nil
+}
+
+func (blocking *Blocking) decode(persisted persistedBlocking) error {
+	if persisted.Enabled != nil {
+		blocking.Enabled = *persisted.Enabled
+	}
+	if persisted.Mode != nil {
+		mode, err := blocklist.ParseMode(*persisted.Mode)
+		if err != nil {
+			return err
+		}
+		blocking.Mode = mode
+	}
+	if persisted.RefreshInterval != nil {
+		duration, err := time.ParseDuration(strings.TrimSpace(*persisted.RefreshInterval))
+		if err != nil {
+			return fmt.Errorf("refresh_interval: %w", err)
+		}
+		blocking.RefreshInterval = duration
+	}
+	if persisted.Sources != nil {
+		blocking.Sources = persisted.Sources
+	}
+	if persisted.Allow != nil {
+		blocking.Allow = persisted.Allow
+	}
+	if persisted.Deny != nil {
+		blocking.Deny = persisted.Deny
+	}
 	return nil
 }
 
@@ -276,11 +466,47 @@ func ApplyEnvironmentWithLookup(base Settings, lookup func(string) (string, bool
 	if value, ok := lookup(EnvLatencyPath); ok {
 		result.LatencyCheckPath = strings.TrimSpace(value)
 	}
+	if value, ok := lookup(config.EnvBlockEnabled); ok {
+		enabled, err := strconv.ParseBool(strings.TrimSpace(value))
+		if err != nil {
+			return Settings{}, fmt.Errorf("%s: %w", config.EnvBlockEnabled, err)
+		}
+		result.Blocking.Enabled = enabled
+	}
+	if value, ok := lookup(config.EnvBlockMode); ok {
+		mode, err := blocklist.ParseMode(value)
+		if err != nil {
+			return Settings{}, fmt.Errorf("%s: %w", config.EnvBlockMode, err)
+		}
+		result.Blocking.Mode = mode
+	}
+	if value, ok := lookup(config.EnvBlockInterval); ok {
+		interval, err := time.ParseDuration(strings.TrimSpace(value))
+		if err != nil {
+			return Settings{}, fmt.Errorf("%s: %w", config.EnvBlockInterval, err)
+		}
+		result.Blocking.RefreshInterval = interval
+	}
+	if value, ok := lookup(config.EnvBlockSources); ok {
+		result.Blocking.Sources = splitList(value)
+	}
 	result = result.normalized()
 	if err := result.Validate(); err != nil {
 		return Settings{}, fmt.Errorf("environment settings: %w", err)
 	}
 	return result, nil
+}
+
+// splitList parses a comma-separated environment list.
+func splitList(value string) []string {
+	fields := strings.Split(value, ",")
+	result := make([]string, 0, len(fields))
+	for _, field := range fields {
+		if trimmed := strings.TrimSpace(field); trimmed != "" {
+			result = append(result, trimmed)
+		}
+	}
+	return result
 }
 
 // Store persists settings at one explicit filesystem path.

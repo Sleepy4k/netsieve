@@ -301,7 +301,7 @@ func (model *Model) suggestionView(width, limit int) string {
 	rows := make([]string, 0, limit)
 	nameWidth := 0
 	for _, option := range matches {
-		nameWidth = max(nameWidth, lipgloss.Width(option.name))
+		nameWidth = max(nameWidth, lipgloss.Width(option.display()))
 	}
 	nameWidth = min(nameWidth, max(4, innerWidth/4))
 	counterWidth := len(fmt.Sprintf("[%d/%d]", len(matches), len(matches)))
@@ -315,7 +315,7 @@ func (model *Model) suggestionView(width, limit int) string {
 		descriptionWidth := innerWidth - 1 - nameWidth - counterWidth - output.GridColumnGap*3
 		if descriptionWidth < 1 {
 			compactWidth := max(1, innerWidth-1-counterWidth-output.GridColumnGap*2)
-			name := fit(option.name, compactWidth)
+			name := fit(option.display(), compactWidth)
 			if index == selected {
 				name = output.CommandPromptStyle.Render(name)
 			}
@@ -327,7 +327,7 @@ func (model *Model) suggestionView(width, limit int) string {
 			continue
 		}
 
-		name := fit(option.name, nameWidth)
+		name := fit(option.display(), nameWidth)
 		if index == selected {
 			name = output.CommandPromptStyle.Render(name)
 		}
@@ -414,30 +414,26 @@ func renderSettingsField(label string, value textBuffer, active bool, width int)
 	)}
 }
 
+// helpModalView renders the same command table the suggestion bar completes
+// from, so a new command cannot appear in one and be missing from the other.
 func (model *Model) helpModalView(width int) string {
 	innerWidth := max(1, output.ContentWidth(output.ModalStyle, width))
-	commands := []commandOption{
-		{name: "/connect", description: "start the encrypted DNS proxy"},
-		{name: "/disconnect", description: "restore managed DNS"},
-		{name: "/settings", description: "edit and save preferences"},
-		{name: "/refresh", description: "check endpoint latency now"},
-		{name: "/status", description: "open usage charts and runtime details"},
-		{name: "/clear", description: "reset logs, reports, messages, and usage totals"},
-		{name: "/quit", description: "restore DNS and exit"},
-	}
 	nameWidth := 0
-	for _, command := range commands {
-		nameWidth = max(nameWidth, lipgloss.Width(command.name))
+	for _, command := range commandOptions {
+		nameWidth = max(nameWidth, lipgloss.Width(command.display()))
 	}
-	nameWidth = min(nameWidth, max(1, innerWidth/3))
+	nameWidth = min(nameWidth, max(1, innerWidth/2))
 	descriptionWidth := max(1, innerWidth-nameWidth-output.GridColumnGap)
 	lines := []string{output.SectionTitleStyle.Render("COMMANDS"), ""}
-	for _, command := range commands {
+	for _, command := range commandOptions {
 		lines = append(lines, output.JoinGridColumns(
-			fit(command.name, nameWidth),
+			fit(command.display(), nameWidth),
 			fit(command.description, descriptionWidth),
 		))
 	}
+	lines = append(lines, "", output.MutedStyle.Render(clip(
+		"Filtering works at the DNS layer: a blocked domain is never resolved. "+
+			"Hiding page elements and pop-ups needs a browser extension.", innerWidth)))
 	return output.Modal(width).Render(strings.Join(lines, "\n"))
 }
 
@@ -466,6 +462,12 @@ func queryLogLayout(width int) logLayout {
 		{heading: "STATUS", width: 9},
 	}
 	switch {
+	case width >= output.WidthTrace:
+		columns = append(columns,
+			logColumn{heading: "LATENCY", width: 8},
+			logColumn{heading: "CLIENT", width: 20},
+			logColumn{heading: "REQ/RESP", width: 13},
+			logColumn{heading: "SOURCE", width: 22})
 	case width >= output.WidthDetailed:
 		columns = append(columns,
 			logColumn{heading: "LATENCY", width: 8},
@@ -532,16 +534,35 @@ func logCellValue(heading string, event dns.QueryEvent) string {
 	case "STATUS":
 		return string(event.Outcome())
 	case "LATENCY":
-		if event.Duration <= 0 {
+		// A locally answered query has no meaningful round trip, so the cell
+		// says where the answer came from instead of reporting a near-zero time.
+		switch {
+		case event.Status == dns.QueryBlocked:
+			return "rule"
+		case event.Cached:
+			return "cache"
+		case event.Duration <= 0:
 			return "-"
+		default:
+			return fmt.Sprintf("%dms", event.Duration.Milliseconds())
 		}
-		return fmt.Sprintf("%dms", event.Duration.Milliseconds())
 	case "CLIENT":
 		return event.Client
 	case "REQ/RESP":
 		return fmt.Sprintf("%s/%s",
 			formatBytes(uint64(max(0, event.RequestSize)), true),
 			formatBytes(uint64(max(0, event.ResponseSize)), true))
+	case "SOURCE":
+		switch {
+		case event.Rule != "":
+			return event.Rule
+		case event.Cached:
+			return "cache"
+		case event.Status == dns.QuerySuccess:
+			return "upstream"
+		default:
+			return ""
+		}
 	default:
 		return ""
 	}
@@ -581,9 +602,12 @@ func (model *Model) statusLines(width int) []string {
 	if stats.Received < queries {
 		stats.Received = queries
 	}
-	blocked := min(model.usage.blocked, stats.Succeeded)
-	passed := stats.Succeeded - blocked
-	completed := stats.Succeeded + stats.Failed + stats.Dropped
+	// Upstream blocks arrive as successful exchanges carrying NXDOMAIN, so they
+	// are carved out of Succeeded; local rule blocks have their own counter.
+	upstreamBlocked := min(model.usage.blockedUpstream, stats.Succeeded)
+	blocked := stats.Blocked + upstreamBlocked
+	passed := stats.Succeeded - upstreamBlocked
+	completed := stats.Succeeded + stats.Blocked + stats.Failed + stats.Dropped
 	pending := subtractUint64(stats.Received, completed)
 	completionRate := percentage(completed, stats.Received)
 	avgLatency := time.Duration(0)
@@ -632,6 +656,12 @@ func (model *Model) statusLines(width int) []string {
 	}
 	lines = appendStatusSection(lines, "USAGE SINCE LAST CLEAR", renderInformationGrid(usageItems, innerWidth, output.UsageGrid))
 
+	lines = appendStatusSection(lines, "FILTERING",
+		renderInformationGrid(model.blockingItems(stats), innerWidth, output.RuntimeGrid))
+	if sources := model.blocklistSourceLines(innerWidth); len(sources) > 0 {
+		lines = appendStatusSection(lines, "BLOCKLIST SOURCES", sources)
+	}
+
 	typeMetrics := metricsFromMap(model.usage.byType, 0)
 	lines = appendStatusSection(lines, "QUERY TYPES", chartBodyLines(typeMetrics, innerWidth))
 	outcomes := []metric{
@@ -642,9 +672,83 @@ func (model *Model) statusLines(width int) []string {
 		{label: "PENDING", value: pending},
 	}
 	lines = appendStatusSection(lines, "OUTCOMES", chartBodyLines(outcomes, innerWidth))
+	lines = appendStatusSection(lines, "TOP BLOCKED", chartBodyLines(metricsFromMap(model.usage.byBlocked, 8), innerWidth))
 	lines = appendStatusSection(lines, "TOP DOMAINS", chartBodyLines(metricsFromMap(model.usage.byDomain, 8), innerWidth))
 	lines = appendStatusSection(lines, "TOP CLIENTS", chartBodyLines(metricsFromMap(model.usage.byClient, 6), innerWidth))
 	return lines
+}
+
+// blockingItems reports what the local filter is doing, separately from what
+// the upstream resolver blocks, plus cache effectiveness.
+func (model *Model) blockingItems(stats dns.Stats) []informationItem {
+	blocking := model.controller.BlockingStats()
+	cache := stats.Cache
+	cacheRate := percentage(cache.Hits, cache.Hits+cache.Misses)
+
+	items := []informationItem{
+		{label: "Filtering", value: onOff(blocking.Enabled)},
+		{label: "Block mode", value: string(blocking.Mode)},
+		{label: "Deny rules", value: fmt.Sprintf("%d", blocking.Deny)},
+		{label: "Allow rules", value: fmt.Sprintf("%d", blocking.Allow)},
+		{label: "Blocked by rules", value: fmt.Sprintf("%d", stats.Blocked)},
+		{label: "Blocked upstream", value: fmt.Sprintf("%d", model.usage.blockedUpstream)},
+		{label: "Rules loaded", value: relativeTime(blocking.LoadedAt)},
+		{label: "Cache", value: cacheLabel(cache)},
+		{label: "Cache hit rate", value: fmt.Sprintf("%.1f%%", cacheRate)},
+		{label: "Served from cache", value: fmt.Sprintf("%d", model.usage.cached)},
+	}
+	// Cosmetic rules hide page elements, which needs the page. Reporting the
+	// count is how a user learns that part of a list is not being enforced,
+	// rather than assuming NetSieve blocks pop-up elements too.
+	if blocking.Cosmetic > 0 {
+		items = append(items, informationItem{
+			label: "Cosmetic skipped",
+			value: fmt.Sprintf("%d (needs a browser extension)", blocking.Cosmetic),
+		})
+	}
+	if blocking.Unsupported+blocking.Invalid > 0 {
+		items = append(items, informationItem{
+			label: "Rules skipped",
+			value: fmt.Sprintf("%d unsupported, %d invalid", blocking.Unsupported, blocking.Invalid),
+		})
+	}
+	return items
+}
+
+func (model *Model) blocklistSourceLines(width int) []string {
+	sources := model.controller.BlockingStats().Sources
+	if len(sources) == 0 {
+		return nil
+	}
+	lines := make([]string, 0, len(sources))
+	for _, source := range sources {
+		detail := fmt.Sprintf("%d rules", source.Rules)
+		switch {
+		case source.Err != "":
+			detail = "failed: " + source.Err
+		case source.Truncated:
+			detail = fmt.Sprintf("%d rules (truncated)", source.Rules)
+		}
+		if source.Cosmetic > 0 && source.Err == "" {
+			detail += fmt.Sprintf(", %d cosmetic skipped", source.Cosmetic)
+		}
+		lines = append(lines, clip(source.Name+"  "+detail, width))
+	}
+	return lines
+}
+
+func cacheLabel(cache dns.CacheStats) string {
+	if !cache.Enabled {
+		return "disabled"
+	}
+	return fmt.Sprintf("%d / %d entries", cache.Entries, cache.Capacity)
+}
+
+func relativeTime(value time.Time) string {
+	if value.IsZero() {
+		return "never"
+	}
+	return compactDuration(time.Since(value)) + " ago"
 }
 
 type metric struct {
@@ -751,21 +855,30 @@ func renderInformationCell(item informationItem, width, preferredLabelWidth int)
 	return fit(label, labelWidth) + output.GridSeparator() + renderedValue + valuePadding
 }
 
+// displayedStats reconciles the proxy's authoritative counters with the events
+// the terminal actually received. Events are dropped when the UI falls behind,
+// so the counters act as a floor; the per-event tallies supply detail the
+// counters do not carry. Both are needed because /clear rebases the counters
+// without resetting the proxy.
 func (model *Model) displayedStats() dns.Stats {
 	current := model.snapshot.Stats
 	baseline := model.statsBaseline
 	stats := dns.Stats{
 		Received:  subtractUint64(current.Received, baseline.Received),
 		Succeeded: subtractUint64(current.Succeeded, baseline.Succeeded),
+		Blocked:   subtractUint64(current.Blocked, baseline.Blocked),
 		Failed:    subtractUint64(current.Failed, baseline.Failed),
 		Dropped:   subtractUint64(current.Dropped, baseline.Dropped),
+		Cache:     current.Cache,
 	}
 	stats.Received = max(stats.Received, model.displayedQueryTotal())
-	stats.Succeeded = max(stats.Succeeded, model.usage.passed+model.usage.blocked)
+	stats.Succeeded = max(stats.Succeeded, model.usage.passed+model.usage.blockedUpstream)
+	stats.Blocked = max(stats.Blocked, model.usage.blockedLocal)
 	stats.Failed = max(stats.Failed, model.usage.failed)
 	stats.Dropped = max(stats.Dropped, model.usage.dropped)
-	if stats.Succeeded+stats.Failed+stats.Dropped > stats.Received {
-		stats.Succeeded = model.usage.passed + model.usage.blocked
+	if stats.Succeeded+stats.Blocked+stats.Failed+stats.Dropped > stats.Received {
+		stats.Succeeded = model.usage.passed + model.usage.blockedUpstream
+		stats.Blocked = model.usage.blockedLocal
 		stats.Failed = model.usage.failed
 		stats.Dropped = model.usage.dropped
 	}

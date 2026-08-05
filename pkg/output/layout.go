@@ -25,6 +25,9 @@ const (
 	WidthFullLogo = 92
 	// WidthDetailed additionally shows request and response payload sizes.
 	WidthDetailed = 124
+	// WidthTrace additionally shows where each answer came from: the blocklist
+	// rule that matched, the cache, or the upstream resolver.
+	WidthTrace = 150
 
 	// GridColumnGap is the shared horizontal rhythm for tabular and
 	// information-dense UI. Keeping it in one place prevents individual views

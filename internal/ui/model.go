@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"netsieve/internal/blocklist"
 	"netsieve/internal/config"
 	"netsieve/internal/dns"
 	"netsieve/internal/proxy"
@@ -28,6 +29,10 @@ type Controller interface {
 	Shutdown(context.Context) error
 	RefreshLatency(context.Context) error
 	ApplySettings(context.Context, storage.Settings) error
+	Block(context.Context, string) error
+	Allow(context.Context, string) error
+	RefreshBlocklist()
+	BlockingStats() blocklist.Stats
 	Snapshot() proxy.Snapshot
 	Events() <-chan dns.QueryEvent
 	Errors() <-chan error
@@ -137,6 +142,79 @@ var settingsFields = []settingsField{
 			return nil
 		},
 	},
+	{
+		label: "Filtering (on/off)",
+		read:  func(settings storage.Settings) string { return onOff(settings.Blocking.Enabled) },
+		apply: func(settings *storage.Settings, value string) error {
+			enabled, err := parseOnOff(value)
+			if err != nil {
+				return fmt.Errorf("filtering: %w", err)
+			}
+			settings.Blocking.Enabled = enabled
+			return nil
+		},
+	},
+	{
+		label: "Block mode",
+		read:  func(settings storage.Settings) string { return string(settings.Blocking.Mode) },
+		apply: func(settings *storage.Settings, value string) error {
+			mode, err := blocklist.ParseMode(value)
+			if err != nil {
+				return err
+			}
+			settings.Blocking.Mode = mode
+			return nil
+		},
+	},
+	{
+		label: "Blocklist sources",
+		read:  func(settings storage.Settings) string { return strings.Join(settings.Blocking.Sources, ", ") },
+		apply: func(settings *storage.Settings, value string) error {
+			settings.Blocking.Sources = splitCommaList(value)
+			return nil
+		},
+	},
+	{
+		label: "Blocklist refresh",
+		read:  func(settings storage.Settings) string { return settings.Blocking.RefreshInterval.String() },
+		apply: func(settings *storage.Settings, value string) error {
+			interval, err := time.ParseDuration(value)
+			if err != nil {
+				return fmt.Errorf("blocklist refresh: %w", err)
+			}
+			settings.Blocking.RefreshInterval = interval
+			return nil
+		},
+	},
+}
+
+func onOff(value bool) string {
+	if value {
+		return "on"
+	}
+	return "off"
+}
+
+func parseOnOff(value string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "on", "true", "yes", "1", "enabled":
+		return true, nil
+	case "off", "false", "no", "0", "disabled":
+		return false, nil
+	default:
+		return false, fmt.Errorf("%q is not on or off", value)
+	}
+}
+
+func splitCommaList(value string) []string {
+	fields := strings.Split(value, ",")
+	result := make([]string, 0, len(fields))
+	for _, field := range fields {
+		if trimmed := strings.TrimSpace(field); trimmed != "" {
+			result = append(result, trimmed)
+		}
+	}
+	return result
 }
 
 type settingsForm struct {
@@ -161,15 +239,28 @@ func (form *settingsForm) moveField(delta int) {
 
 type commandOption struct {
 	name        string
+	argument    string
 	description string
+}
+
+// display is the name shown in suggestions and help, including the argument
+// placeholder when a command takes one.
+func (option commandOption) display() string {
+	if option.argument == "" {
+		return option.name
+	}
+	return option.name + " " + option.argument
 }
 
 var commandOptions = []commandOption{
 	{name: "/connect", description: "Start proxy and route system DNS"},
 	{name: "/disconnect", description: "Stop proxy and restore default DNS"},
-	{name: "/settings", description: "Edit persistent endpoint and latency settings"},
+	{name: "/settings", description: "Edit persistent endpoint, latency, and filter settings"},
 	{name: "/refresh", description: "Measure the configured API endpoint now"},
 	{name: "/status", description: "Open live usage charts and runtime details"},
+	{name: "/block", argument: "DOMAIN", description: "Block a domain and its subdomains"},
+	{name: "/allow", argument: "DOMAIN", description: "Exempt a domain and its subdomains"},
+	{name: "/blocklist", description: "Show filter sources and reload them now"},
 	{name: "/clear", description: "Reset logs, reports, messages, and usage totals"},
 	{name: "/help", description: "Show command reference"},
 	{name: "/quit", description: "Restore DNS and exit immediately"},
@@ -185,21 +276,29 @@ func newSettingsForm(value storage.Settings) settingsForm {
 }
 
 type usageSummary struct {
-	startedAt     time.Time
-	queries       uint64
-	passed        uint64
-	blocked       uint64
-	failed        uint64
-	dropped       uint64
-	requestBytes  uint64
-	responseBytes uint64
-	latencyTotal  time.Duration
-	latencyCount  uint64
-	byType        map[string]uint64
-	byDomain      map[string]uint64
-	byClient      map[string]uint64
-	pending       map[uint64]dns.QueryEvent
-	finished      map[uint64]struct{}
+	startedAt time.Time
+	queries   uint64
+	passed    uint64
+	blocked   uint64
+	// blockedLocal and blockedUpstream split the blocked total by who decided.
+	// A local rule never left the machine; an upstream block is the resolver's
+	// NXDOMAIN or REFUSED. Keeping them apart is what makes the report able to
+	// say whether NetSieve's own filter is doing anything.
+	blockedLocal    uint64
+	blockedUpstream uint64
+	failed          uint64
+	dropped         uint64
+	cached          uint64
+	requestBytes    uint64
+	responseBytes   uint64
+	latencyTotal    time.Duration
+	latencyCount    uint64
+	byType          map[string]uint64
+	byDomain        map[string]uint64
+	byClient        map[string]uint64
+	byBlocked       map[string]uint64
+	pending         map[uint64]dns.QueryEvent
+	finished        map[uint64]struct{}
 }
 
 func newUsageSummary(startedAt time.Time) usageSummary {
@@ -208,6 +307,7 @@ func newUsageSummary(startedAt time.Time) usageSummary {
 		byType:    make(map[string]uint64),
 		byDomain:  make(map[string]uint64),
 		byClient:  make(map[string]uint64),
+		byBlocked: make(map[string]uint64),
 		pending:   make(map[uint64]dns.QueryEvent),
 		finished:  make(map[uint64]struct{}),
 	}
@@ -242,16 +342,32 @@ func (usage *usageSummary) record(event dns.QueryEvent) {
 		usage.latencyTotal += event.Duration
 		usage.latencyCount++
 	}
+	if event.Cached {
+		usage.cached++
+	}
 	switch event.Outcome() {
 	case dns.OutcomePassed:
 		usage.passed++
 	case dns.OutcomeBlocked:
 		usage.blocked++
+		if event.Status == dns.QueryBlocked {
+			usage.blockedLocal++
+		} else {
+			usage.blockedUpstream++
+		}
+		usage.byBlocked[eventDomain(event)]++
 	case dns.OutcomeDropped:
 		usage.dropped++
 	case dns.OutcomeError:
 		usage.failed++
 	}
+}
+
+func eventDomain(event dns.QueryEvent) string {
+	if domain := strings.TrimSpace(event.Domain); domain != "" {
+		return domain
+	}
+	return "<unknown>"
 }
 
 // evictStalePending drops pending entries whose completion event was discarded
@@ -278,10 +394,7 @@ func (usage *usageSummary) addQuery(event dns.QueryEvent) {
 	if queryType == "" {
 		queryType = "UNKNOWN"
 	}
-	domain := strings.TrimSpace(event.Domain)
-	if domain == "" {
-		domain = "<unknown>"
-	}
+	domain := eventDomain(event)
 	client := strings.TrimSpace(event.Client)
 	if client == "" {
 		client = "<unknown>"
@@ -316,6 +429,7 @@ type Model struct {
 	busy             bool
 	checking         bool
 	operation        string
+	pendingRule      string
 	status           string
 	err              error
 	quitOnDone       bool

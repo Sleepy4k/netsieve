@@ -7,30 +7,39 @@ import (
 	"fmt"
 	"io"
 	"mime"
-	"net"
 	"net/http"
 	"time"
 
 	"netsieve/internal/config"
 )
 
-func (p *Proxy) forward(run *proxyRun, packet []byte, clientAddress *net.UDPAddr, event QueryEvent) {
+func (p *Proxy) forward(run *proxyRun, packet []byte, client *clientConn, event QueryEvent) {
 	body, rcode, err := p.forwardDNS(run.ctx, packet)
 	if err != nil {
-		p.completeWithFailure(run, event, packet, clientAddress, QueryError, err.Error())
+		p.completeWithFailure(event, packet, client, QueryError, err.Error())
 		return
 	}
-	if _, err := run.connection.WriteToUDP(body, clientAddress); err != nil {
+	// Cache the untruncated answer: the full response is what a later TCP
+	// client, or one advertising a larger EDNS0 buffer, should receive.
+	if p.cache != nil {
+		if question, questionErr := firstQuestion(packet); questionErr == nil {
+			if key, ok := keyFor(packet, question); ok {
+				p.cache.put(key, body, time.Now())
+			}
+		}
+	}
+	written, err := client.respond(packet, body)
+	if err != nil {
 		// The write already failed, so a SERVFAIL would fail the same way.
 		event.ResponseSize = len(body)
-		p.completeWithFailure(run, event, nil, nil, QueryError,
+		p.completeWithFailure(event, nil, nil, QueryError,
 			fmt.Sprintf("write DNS response: %v", err))
 		return
 	}
 	p.counts.succeeded.Add(1)
 	event.Status = QuerySuccess
 	event.Duration = time.Since(event.Time)
-	event.ResponseSize = len(body)
+	event.ResponseSize = written
 	event.RCode = &rcode
 	p.emit(event)
 }
