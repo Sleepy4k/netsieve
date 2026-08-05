@@ -222,28 +222,3 @@ Commands:
 /help               show the command reference
 /quit               restore DNS and exit
 ```
-
-`/status` opens a scrollable report with runtime details, controller totals,
-traffic and latency summaries, filtering and cache effectiveness, blocklist
-source health, query-type and outcome charts, and top blocked domains, domains,
-and clients. `/clear` returns to the live log and resets logs, report totals,
-messages, forms, help/status pages, and the visible query counter. It does not
-disconnect the proxy or overwrite saved settings.
-
-## Responsive layout
-
-The interface reflows from one set of breakpoints in
-[`pkg/output`](./pkg/output/layout.go): the query table reveals latency at 62
-columns, the client at 86, payload sizes at 124, and the answer source at 150;
-the full ASCII logo appears at 92 and stacks below 34. On wide terminals the
-`SOURCE` column shows whether an answer came from a blocklist rule, the cache, or
-the upstream resolver.
-
-Colors are adaptive, so the interface stays readable on light-background
-terminals. The background is taken from `NETSIEVE_BACKGROUND` (`dark` or
-`light`) or from `COLORFGBG`, and defaults to dark; both are resolved from the
-environment rather than by querying the terminal, which would otherwise block
-the first frame. `NO_COLOR` and `TERM=dumb` are honoured, and `NETSIEVE_ASCII=1`
-switches to a plain-ASCII border set for terminals or fonts that cannot render
-box-drawing characters. The UI tokens are documented in
-[`docs/color-palette.md`](./docs/color-palette.md).
