@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -31,7 +32,7 @@ func TestSettingsJSONUsesHumanReadableDuration(t *testing.T) {
 	if err := json.Unmarshal(encoded, &decoded); err != nil {
 		t.Fatalf("Unmarshal: %v", err)
 	}
-	if decoded != value {
+	if !reflect.DeepEqual(decoded, value) {
 		t.Fatalf("decoded = %#v, want %#v", decoded, value)
 	}
 }
@@ -74,7 +75,7 @@ func TestStoreMissingLoadAndRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load missing file: %v", err)
 	}
-	if loaded != Default() {
+	if !reflect.DeepEqual(loaded, Default()) {
 		t.Fatalf("Load missing file = %#v, want defaults", loaded)
 	}
 
@@ -87,7 +88,7 @@ func TestStoreMissingLoadAndRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load saved file: %v", err)
 	}
-	if roundTrip != loaded {
+	if !reflect.DeepEqual(roundTrip, loaded) {
 		t.Fatalf("Load saved file = %#v, want %#v", roundTrip, loaded)
 	}
 

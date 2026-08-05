@@ -19,6 +19,19 @@ func (state platformState) isZero() bool {
 	return !state.Captured
 }
 
+// validate rejects journal contents that cannot be restored. The recovery
+// journal is read straight from disk at startup, so a truncated or edited file
+// must fail here rather than during restoration.
+func (state platformState) validate() error {
+	if !state.Captured {
+		return errors.New("captured DNS state is empty")
+	}
+	if strings.TrimSpace(state.DNSOutput) == "" && strings.TrimSpace(state.DomainOutput) == "" {
+		return errors.New("captured DNS state contains no resolvectl output")
+	}
+	return nil
+}
+
 func capturePlatformState(ctx context.Context, manager *Manager) (platformState, error) {
 	dnsOutput, err := manager.run(ctx, "resolvectl", "dns", manager.adapter)
 	if err != nil {

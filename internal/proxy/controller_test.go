@@ -109,7 +109,7 @@ func TestDisconnectKeepsProxyRunningWhenRestoreFails(t *testing.T) {
 	activeProxy.running = true
 	manager := &fakeManager{state: StateRedirected, restoreErr: errors.New("no permission")}
 	controller := newController(initial, nil, "127.0.0.1:0", "eth0",
-		func(string, string, string, string) proxy { return activeProxy }, manager)
+		func(dns.Options) proxy { return activeProxy }, manager)
 	controller.connected = true
 	t.Cleanup(func() {
 		manager.restoreErr = nil
@@ -130,7 +130,7 @@ func TestShutdownStopsProxyAfterSuccessfulRestore(t *testing.T) {
 	activeProxy.running = true
 	manager := &fakeManager{state: StateRedirected}
 	controller := newController(initial, nil, "127.0.0.1:0", "eth0",
-		func(string, string, string, string) proxy { return activeProxy }, manager)
+		func(dns.Options) proxy { return activeProxy }, manager)
 	controller.connected = true
 
 	if err := controller.Shutdown(context.Background()); err != nil {
@@ -151,8 +151,8 @@ func TestApplySettingsWhileDisconnectedDoesNotStartListener(t *testing.T) {
 	manager := &fakeManager{state: StateOriginal}
 	store := &fakeStore{}
 	controller := newController(initial, store, "127.0.0.1:53", "eth0",
-		func(endpoint, _, _, _ string) proxy {
-			if endpoint == initial.DoHURL {
+		func(options dns.Options) proxy {
+			if options.Endpoint == initial.DoHURL {
 				return oldProxy
 			}
 			return newProxy
@@ -180,8 +180,8 @@ func TestSnapshotPreservesAllStatsAcrossProxyReplacement(t *testing.T) {
 	newProxy.stats = dns.Stats{Received: 3, Succeeded: 2, Failed: 1}
 	manager := &fakeManager{state: StateOriginal}
 	controller := newController(initial, nil, "127.0.0.1:53", "eth0",
-		func(endpoint, _, _, _ string) proxy {
-			if endpoint == initial.DoHURL {
+		func(options dns.Options) proxy {
+			if options.Endpoint == initial.DoHURL {
 				return oldProxy
 			}
 			return newProxy
@@ -206,7 +206,7 @@ func TestFatalListenerRestoresSystemDNS(t *testing.T) {
 	activeProxy.running = true
 	manager := &fakeManager{state: StateRedirected}
 	controller := newController(initial, nil, "127.0.0.1:0", "eth0",
-		func(string, string, string, string) proxy { return activeProxy }, manager)
+		func(dns.Options) proxy { return activeProxy }, manager)
 	controller.connected = true
 
 	activeProxy.mu.Lock()
@@ -233,7 +233,7 @@ func TestAdapterChangeRestoresThenRedirectsNewAdapter(t *testing.T) {
 	oldManager := &fakeManager{state: StateRedirected}
 	newManager := &fakeManager{state: StateOriginal}
 	controller := newController(initial, nil, "127.0.0.1:0", "wifi0",
-		func(string, string, string, string) proxy { return activeProxy }, oldManager)
+		func(dns.Options) proxy { return activeProxy }, oldManager)
 	controller.newManager = func(adapter string) dnsManager {
 		if adapter != "eth0" {
 			t.Fatalf("new manager adapter = %q", adapter)
@@ -260,7 +260,7 @@ func TestAdapterChangeWhileDisconnectedRefreshesTransport(t *testing.T) {
 	inactiveProxy := newFakeProxy(initial.DoHURL)
 	manager := &fakeManager{state: StateOriginal}
 	controller := newController(initial, nil, "127.0.0.1:0", "wifi0",
-		func(string, string, string, string) proxy { return inactiveProxy }, manager)
+		func(dns.Options) proxy { return inactiveProxy }, manager)
 	controller.newManager = func(string) dnsManager { return &fakeManager{state: StateOriginal} }
 
 	controller.rebindAdapter("eth0")

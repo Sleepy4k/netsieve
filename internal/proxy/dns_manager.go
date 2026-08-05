@@ -334,8 +334,10 @@ func (manager *Manager) recoverJournal(ctx context.Context) error {
 	if err := json.Unmarshal(journal.Platform, &saved); err != nil {
 		return fmt.Errorf("decode saved DNS state: %w", err)
 	}
-	if saved.isZero() {
-		return errors.New("DNS recovery journal contains no captured state")
+	// Validate before restoring: the journal is untrusted input from disk, and a
+	// malformed record must not reach the platform restore commands.
+	if err := saved.validate(); err != nil {
+		return fmt.Errorf("DNS recovery journal is unusable: %w", err)
 	}
 	manager.adapter = strings.TrimSpace(journal.Adapter)
 	manager.saved = saved
@@ -412,11 +414,44 @@ func (manager *Manager) run(ctx context.Context, name string, args ...string) ([
 	output, err := manager.runner.Run(commandCtx, name, args...)
 	if err != nil {
 		if commandCtx.Err() != nil {
-			return output, fmt.Errorf("%s: %w", name, commandCtx.Err())
+			// A timeout here is usually an authorization prompt rather than a
+			// slow command: resolvectl, networksetup, and netsh all block on
+			// one when the caller lacks privileges, and NetSieve has no way to
+			// answer it.
+			return output, fmt.Errorf("%s: %w (it may be waiting for authorization; %s)",
+				name, commandCtx.Err(), platform.ElevationHint())
 		}
-		return output, err
+		return output, explainCommandError(name, err)
 	}
 	return output, nil
+}
+
+// explainCommandError adds the operational context that a raw "exit status 1"
+// or "permission denied" leaves out: changing system DNS needs elevation, and
+// each platform depends on one specific tool being installed.
+func explainCommandError(name string, err error) error {
+	switch {
+	case platform.IsCommandMissing(err):
+		return fmt.Errorf("%w (%s)", err, requiredToolHint(name))
+	case platform.IsPermissionError(err):
+		return fmt.Errorf("%w (changing system DNS needs elevated privileges; %s)",
+			err, platform.ElevationHint())
+	default:
+		return err
+	}
+}
+
+func requiredToolHint(name string) string {
+	switch name {
+	case "resolvectl":
+		return "NetSieve manages Linux DNS through systemd-resolved; install it or enable systemd-resolved"
+	case "networksetup":
+		return "networksetup is part of macOS and should be at /usr/sbin; check PATH"
+	case "netsh":
+		return "netsh is part of Windows and should be at %SystemRoot%\\System32; check PATH"
+	default:
+		return "install " + name + " or make it available on PATH"
+	}
 }
 
 func nonNilContext(ctx context.Context) context.Context {

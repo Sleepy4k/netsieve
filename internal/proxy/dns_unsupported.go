@@ -13,6 +13,13 @@ type platformState struct {
 
 func (state platformState) isZero() bool { return !state.Captured }
 
+func (state platformState) validate() error {
+	if !state.Captured {
+		return errors.New("captured DNS state is empty")
+	}
+	return nil
+}
+
 func capturePlatformState(context.Context, *Manager) (platformState, error) {
 	return platformState{}, errors.New("system DNS redirection is unsupported on this operating system")
 }

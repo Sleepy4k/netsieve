@@ -3,10 +3,12 @@ package ui
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"netsieve/internal/blocklist"
 	"netsieve/internal/config"
 	"netsieve/internal/dns"
 	"netsieve/internal/proxy"
@@ -17,6 +19,10 @@ import (
 )
 
 type fakeController struct {
+	blocked     []string
+	allowed     []string
+	reloads     int
+	blocking    blocklist.Stats
 	snapshot    proxy.Snapshot
 	events      chan dns.QueryEvent
 	errors      chan error
@@ -40,6 +46,17 @@ func newFakeController() *fakeController {
 		errors: make(chan error, 4),
 	}
 }
+
+func (fake *fakeController) Block(_ context.Context, domain string) error {
+	fake.blocked = append(fake.blocked, domain)
+	return nil
+}
+func (fake *fakeController) Allow(_ context.Context, domain string) error {
+	fake.allowed = append(fake.allowed, domain)
+	return nil
+}
+func (fake *fakeController) RefreshBlocklist()              { fake.reloads++ }
+func (fake *fakeController) BlockingStats() blocklist.Stats { return fake.blocking }
 
 func (fake *fakeController) Connect(context.Context) error {
 	fake.connected++
@@ -163,10 +180,10 @@ func TestSettingsSave(t *testing.T) {
 	model := NewModel(fake)
 	updated, _ := model.executeCommand("/settings")
 	model = updated.(*Model)
-	model.settings.fields[0] = newTextBuffer("https://resolver.example/dns-query")
-	model.settings.fields[1] = newTextBuffer("12s")
-	model.settings.fields[2] = newTextBuffer("health.example")
-	model.settings.fields[3] = newTextBuffer("/api/info/login")
+	model.settings.values[0] = newTextBuffer("https://resolver.example/dns-query")
+	model.settings.values[1] = newTextBuffer("12s")
+	model.settings.values[2] = newTextBuffer("health.example")
+	model.settings.values[3] = newTextBuffer("/api/info/login")
 	updated, command := model.Update(tea.KeyMsg{Type: tea.KeyCtrlS})
 	model = updated.(*Model)
 	updated, _ = model.Update(command())
@@ -241,17 +258,18 @@ func TestCommandSuggestionsShowMultipleMatchesAndScroll(t *testing.T) {
 	model := NewModel(newFakeController())
 	model.width, model.height = 100, 32
 	model.focusCommand(modeHome)
+	total := len(commandOptions)
 	view := model.View()
-	for _, expected := range []string{"/connect", "/disconnect", "/settings", "[1/8]"} {
+	for _, expected := range []string{"/connect", "/disconnect", "/settings", fmt.Sprintf("[1/%d]", total)} {
 		if !strings.Contains(view, expected) {
 			t.Fatalf("suggestion view missing %q:\n%s", expected, view)
 		}
 	}
-	for range 6 {
+	for range total - 2 {
 		model.moveSuggestion(1)
 	}
 	view = model.View()
-	if strings.Contains(view, "/connect") || !strings.Contains(view, "[7/8]") {
+	if strings.Contains(view, "/connect") || !strings.Contains(view, fmt.Sprintf("[%d/%d]", total-1, total)) {
 		t.Fatalf("long recommendation list did not scroll:\n%s", view)
 	}
 
@@ -344,11 +362,20 @@ func TestStatusReportIncludesChartsAndRuntimeDetails(t *testing.T) {
 	model.snapshot = fake.snapshot
 	updated, _ := model.executeCommand("/status")
 	model = updated.(*Model)
-	view := model.View()
-	for _, expected := range []string{"NETSIEVE STATUS", "USAGE SINCE LAST CLEAR", "QUERY TYPES", "PASSED", "BLOCKED", "Adapter:", "eth0"} {
-		if !strings.Contains(view, expected) {
-			t.Fatalf("status view missing %q:\n%s", expected, view)
+	// The report is longer than one screen, so section coverage is asserted on
+	// the full body while the rendered view proves the top of it is on screen.
+	report := strings.Join(model.statusLines(model.width), "\n")
+	for _, expected := range []string{
+		"NETSIEVE STATUS", "USAGE SINCE LAST CLEAR", "FILTERING", "QUERY TYPES",
+		"OUTCOMES", "TOP BLOCKED", "TOP DOMAINS", "TOP CLIENTS", "PASSED", "BLOCKED", "Adapter:", "eth0",
+	} {
+		if !strings.Contains(report, expected) {
+			t.Fatalf("status report missing %q:\n%s", expected, report)
 		}
+	}
+	view := model.View()
+	if !strings.Contains(view, "NETSIEVE STATUS") || !strings.Contains(view, "RUNTIME") {
+		t.Fatalf("status view did not render its first sections:\n%s", view)
 	}
 	model.scrollStatus(1000)
 	if view = model.View(); !strings.Contains(view, "TOP CLIENTS") {
