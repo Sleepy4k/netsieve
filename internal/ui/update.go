@@ -12,7 +12,6 @@ import (
 	"netsieve/internal/storage"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 )
 
 func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
@@ -269,9 +268,9 @@ func (model *Model) handleStatusKey(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "down", "j":
 		model.scrollStatus(1)
 	case "pgup":
-		model.scrollStatus(-model.logViewportHeight())
+		model.scrollStatus(-model.statusViewportHeight())
 	case "pgdown":
-		model.scrollStatus(model.logViewportHeight())
+		model.scrollStatus(model.statusViewportHeight())
 	case "home", "g":
 		model.statusScroll = 0
 	case "end", "G":
@@ -305,14 +304,13 @@ func (model *Model) scrollStatus(delta int) {
 }
 
 func (model *Model) statusScrollMaximum() int {
-	width := model.contentWidth()
-	height := model.height
-	if height <= 0 {
-		height = 24
-	}
-	mainHeight := height - lipgloss.Height(model.header(width)) - lipgloss.Height(model.bottomView(width, 0))
-	visibleRows := maxInt(1, mainHeight-2)
-	return maxInt(0, len(model.statusLines(width))-visibleRows)
+	screen := model.measureFrame()
+	return max(0, len(model.statusLines(screen.width))-model.statusRowCapacity(screen))
+}
+
+// statusViewportHeight is the page-scroll step inside the /status report.
+func (model *Model) statusViewportHeight() int {
+	return model.statusRowCapacity(model.measureFrame())
 }
 
 func (model *Model) commandMatches() []commandOption {
@@ -567,9 +565,18 @@ func title(value string) string {
 	return string(runes)
 }
 
+// contentWidth and contentHeight fall back to a conventional terminal size for
+// the frames rendered before the first tea.WindowSizeMsg arrives.
 func (model *Model) contentWidth() int {
 	if model.width > 0 {
 		return model.width
 	}
-	return 80
+	return defaultTerminalWidth
+}
+
+func (model *Model) contentHeight() int {
+	if model.height > 0 {
+		return model.height
+	}
+	return defaultTerminalHeight
 }

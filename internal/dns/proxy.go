@@ -7,12 +7,15 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"netsieve/internal/config"
+	"netsieve/pkg/platform"
 )
 
 // Proxy receives local UDP DNS queries and forwards them to one pinned
@@ -233,7 +236,11 @@ func (p *Proxy) Start() error {
 		connection, err := net.ListenUDP("udp", address)
 		if err != nil {
 			p.lifecycleMu.Unlock()
-			return fmt.Errorf("listen for DNS queries: %w", err)
+			if platform.IsPermissionError(err) {
+				return fmt.Errorf("listen for DNS queries on %s: %w (binding a port below 1024 needs elevated privileges; %s)",
+					p.listenAddr, err, platform.ElevationHint())
+			}
+			return fmt.Errorf("listen for DNS queries on %s: %w", p.listenAddr, err)
 		}
 		ctx, cancelRun := context.WithCancel(context.Background())
 		run := &proxyRun{
@@ -332,8 +339,13 @@ func (p *Proxy) listen(run *proxyRun) {
 	}
 }
 
+// maxConsecutiveReadErrors bounds retries of per-datagram read failures so a
+// permanently broken socket cannot spin the listener in a hot loop.
+const maxConsecutiveReadErrors = 32
+
 func (p *Proxy) runListenLoop(run *proxyRun) error {
 	buffer := make([]byte, config.MaxDNSMessageSize)
+	consecutiveErrors := 0
 	for {
 		n, clientAddress, err := run.connection.ReadFromUDP(buffer)
 		if err != nil {
@@ -343,17 +355,40 @@ func (p *Proxy) runListenLoop(run *proxyRun) error {
 			if errors.Is(err, net.ErrClosed) {
 				return err
 			}
-			if temporary, ok := err.(net.Error); ok && temporary.Temporary() {
-				continue
+			if !isRecoverableReadError(err) {
+				return err
 			}
-			return err
+			consecutiveErrors++
+			if consecutiveErrors >= maxConsecutiveReadErrors {
+				return fmt.Errorf("%d consecutive DNS read failures: %w", consecutiveErrors, err)
+			}
+			continue
 		}
+		consecutiveErrors = 0
 		if n == 0 || clientAddress == nil {
 			continue
 		}
 		packet := append([]byte(nil), buffer[:n]...)
 		p.accept(run, packet, clientAddress)
 	}
+}
+
+// isRecoverableReadError reports failures that affect a single datagram rather
+// than the socket itself. net.Error.Temporary is deprecated and reports false
+// for the *net.OpError values returned here, so relying on it turned one bad
+// read into a listener shutdown and left the host without DNS.
+func isRecoverableReadError(err error) bool {
+	switch {
+	case errors.Is(err, os.ErrDeadlineExceeded),
+		errors.Is(err, syscall.EINTR),
+		errors.Is(err, syscall.EAGAIN),
+		errors.Is(err, syscall.ECONNREFUSED),
+		errors.Is(err, syscall.EMSGSIZE),
+		errors.Is(err, syscall.ENOBUFS):
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 func (p *Proxy) accept(run *proxyRun, packet []byte, clientAddress *net.UDPAddr) {

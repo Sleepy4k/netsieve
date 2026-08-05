@@ -5,7 +5,9 @@ package proxy
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"strings"
 )
 
@@ -17,6 +19,24 @@ type platformState struct {
 }
 
 func (state platformState) isZero() bool { return !state.Captured }
+
+// validate rejects journal contents that cannot be restored. The recovery
+// journal is read straight from disk at startup, so a truncated or edited file
+// must fail here rather than during restoration.
+func (state platformState) validate() error {
+	if !state.Captured {
+		return errors.New("captured DNS state is empty")
+	}
+	if strings.TrimSpace(state.Service) == "" {
+		return errors.New("captured DNS state has no network service name")
+	}
+	for _, server := range state.Servers {
+		if net.ParseIP(server) == nil {
+			return fmt.Errorf("captured DNS server %q is not an IP address", server)
+		}
+	}
+	return nil
+}
 
 func capturePlatformState(ctx context.Context, manager *Manager) (platformState, error) {
 	service, err := darwinService(ctx, manager, manager.adapter)

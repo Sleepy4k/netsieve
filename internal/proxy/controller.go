@@ -90,10 +90,30 @@ type Controller struct {
 
 	events        chan dns.QueryEvent
 	errors        chan error
-	relayCancel   context.CancelFunc
-	relayWG       sync.WaitGroup
+	relay         *eventRelay
 	adapterCancel context.CancelFunc
 	adapterWG     sync.WaitGroup
+}
+
+// eventRelay forwards one proxy's event and error streams onto the controller's
+// stable streams. Each relay owns its own context and completion channel, so a
+// replacement can be started while the previous one is still draining. Sharing a
+// single WaitGroup across successive relays would risk adding to it while a
+// concurrent Shutdown was waiting on it.
+type eventRelay struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+// stop cancels the relay and waits for both goroutines to finish. It must only
+// be called with opMu released: the error goroutine takes opMu to recover from a
+// fatal listener failure, so waiting for it while holding opMu would deadlock.
+func (relay *eventRelay) stop() {
+	if relay == nil {
+		return
+	}
+	relay.cancel()
+	<-relay.done
 }
 
 // New constructs a production controller without changing system DNS.
@@ -140,7 +160,7 @@ func newController(
 	canonical := initial.Normalized()
 	controller.settings = canonical
 	controller.proxy = newProxy(canonical.DoHURL, listenAddr, canonical.LatencyCheckDomain, canonical.LatencyCheckPath)
-	controller.startRelayLocked(controller.proxy)
+	controller.relay = controller.startRelay(controller.proxy, 0)
 	return controller
 }
 
@@ -582,26 +602,35 @@ func (controller *Controller) rollbackSettings(
 
 func (controller *Controller) installProxy(next proxy, nextSettings storage.Settings, oldStats dns.Stats, connected bool) {
 	controller.mu.Lock()
-	if controller.relayCancel != nil {
-		controller.relayCancel()
-	}
+	previous := controller.relay
 	controller.proxy = next
 	controller.settings = nextSettings
 	controller.statsBase = addStats(controller.statsBase, oldStats)
 	controller.connected = connected
 	controller.latency = 0
 	controller.latencyErr = nil
-	controller.startRelayLocked(next)
+	controller.relay = controller.startRelay(next, controller.statsBase.Received)
 	controller.mu.Unlock()
+
+	// Cancel without waiting. installProxy runs under opMu, and the outgoing
+	// relay's error goroutine may be blocked acquiring opMu inside
+	// recoverFatalListener; waiting here would deadlock. The goroutines observe
+	// the canceled context and exit on their own.
+	if previous != nil {
+		previous.cancel()
+	}
 }
 
-func (controller *Controller) startRelayLocked(source proxy) {
+// startRelay forwards source's streams onto the controller's stable streams.
+// eventBase offsets query IDs so they keep increasing across proxy replacements.
+func (controller *Controller) startRelay(source proxy, eventBase uint64) *eventRelay {
 	ctx, cancel := context.WithCancel(context.Background())
-	controller.relayCancel = cancel
-	controller.relayWG.Add(2)
-	eventBase := controller.statsBase.Received
+	relay := &eventRelay{cancel: cancel, done: make(chan struct{})}
+
+	var running sync.WaitGroup
+	running.Add(2)
 	go func(events <-chan dns.QueryEvent) {
-		defer controller.relayWG.Done()
+		defer running.Done()
 		for {
 			select {
 			case <-ctx.Done():
@@ -620,7 +649,7 @@ func (controller *Controller) startRelayLocked(source proxy) {
 		}
 	}(source.Events())
 	go func(failures <-chan error) {
-		defer controller.relayWG.Done()
+		defer running.Done()
 		for {
 			select {
 			case <-ctx.Done():
@@ -633,6 +662,11 @@ func (controller *Controller) startRelayLocked(source proxy) {
 			}
 		}
 	}(source.Errors())
+	go func() {
+		running.Wait()
+		close(relay.done)
+	}()
+	return relay
 }
 
 func addStats(left, right dns.Stats) dns.Stats {
@@ -703,12 +737,11 @@ func (controller *Controller) emitError(err error) {
 	}
 }
 
+// stopRelay must be called with opMu released; see eventRelay.stop.
 func (controller *Controller) stopRelay() {
 	controller.mu.Lock()
-	if controller.relayCancel != nil {
-		controller.relayCancel()
-		controller.relayCancel = nil
-	}
+	relay := controller.relay
+	controller.relay = nil
 	controller.mu.Unlock()
-	controller.relayWG.Wait()
+	relay.stop()
 }

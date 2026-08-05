@@ -68,7 +68,7 @@ func newDoHClient(ctx context.Context, endpoint string, timeout time.Duration) (
 			return nil, fmt.Errorf("refusing unexpected upstream target %q", address)
 		}
 
-		start := int(nextIP.Add(1)-1) % len(ips)
+		start := upstreamIndex(nextIP.Add(1)-1, len(ips))
 		var dialErr error
 		for offset := range ips {
 			ip := ips[(start+offset)%len(ips)]
@@ -88,6 +88,16 @@ func newDoHClient(ctx context.Context, endpoint string, timeout time.Duration) (
 			return http.ErrUseLastResponse
 		},
 	}, nil
+}
+
+// upstreamIndex reduces the round-robin counter to a valid address index. The
+// modulus is taken in uint32 because int(uint32) wraps negative past 2^31 on
+// 32-bit architectures, which would produce a negative slice index.
+func upstreamIndex(counter uint32, addresses int) int {
+	if addresses <= 0 {
+		return 0
+	}
+	return int(counter % uint32(addresses))
 }
 
 func defaultTransport() *http.Transport {

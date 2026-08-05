@@ -19,15 +19,15 @@ const (
 // fraction of the terminal. The information panel receives every remaining
 // column and begins immediately after the logo.
 func HeaderColumns(width int, logoContent string) (logoWidth, infoWidth int, stacked bool) {
-	width = nonNegative(width)
+	width = max(0, width)
 	if width < stackedHeaderWidth {
 		return width, width, true
 	}
-	logoWidth = nonNegative(lipgloss.Width(logoContent))
+	logoWidth = max(0, lipgloss.Width(logoContent))
 	if logoWidth > width {
 		logoWidth = width
 	}
-	infoWidth = nonNegative(width - logoWidth - GridColumnGap)
+	infoWidth = max(0, width-logoWidth-GridColumnGap)
 	return logoWidth, infoWidth, false
 }
 
@@ -60,8 +60,8 @@ func GridColumns(width, count int) []int {
 	if count <= 0 {
 		return nil
 	}
-	width = nonNegative(width)
-	available := nonNegative(width - GridColumnGap*(count-1))
+	width = max(0, width)
+	available := max(0, width-GridColumnGap*(count-1))
 	base := available / count
 	remainder := available % count
 	columns := make([]int, count)
@@ -100,19 +100,12 @@ func JoinGridColumns(columns ...string) string {
 func outerWidth(style lipgloss.Style, width int) lipgloss.Style {
 	// Lip Gloss v0.9 treats padding as part of Width but adds borders outside
 	// it, so only the border size is removed from the requested outer width.
-	available := nonNegative(width - style.GetHorizontalBorderSize())
+	available := max(0, width-style.GetHorizontalBorderSize())
 	return style.Copy().Width(available)
 }
 
 // ContentWidth returns the usable text width inside a style's padding and
 // border for a requested outer width.
 func ContentWidth(style lipgloss.Style, width int) int {
-	return nonNegative(width - style.GetHorizontalFrameSize())
-}
-
-func nonNegative(value int) int {
-	if value < 0 {
-		return 0
-	}
-	return value
+	return max(0, width-style.GetHorizontalFrameSize())
 }

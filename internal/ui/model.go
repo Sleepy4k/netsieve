@@ -150,6 +150,7 @@ func newUsageSummary(startedAt time.Time) usageSummary {
 }
 
 func (usage *usageSummary) record(event dns.QueryEvent) {
+	defer usage.evictStalePending(event.ID)
 	if _, finished := usage.finished[event.ID]; finished {
 		return
 	}
@@ -172,7 +173,7 @@ func (usage *usageSummary) record(event dns.QueryEvent) {
 	}
 	usage.finished[event.ID] = struct{}{}
 
-	usage.responseBytes += uint64(maxInt(0, event.ResponseSize))
+	usage.responseBytes += uint64(max(0, event.ResponseSize))
 	if event.Duration > 0 {
 		usage.latencyTotal += event.Duration
 		usage.latencyCount++
@@ -189,9 +190,26 @@ func (usage *usageSummary) record(event dns.QueryEvent) {
 	}
 }
 
+// evictStalePending drops pending entries whose completion event was discarded
+// by the nonblocking event stream. Query IDs increase monotonically, so an entry
+// far enough behind the newest ID can never be completed and would otherwise
+// occupy the map for the rest of the session.
+func (usage *usageSummary) evictStalePending(newestID uint64) {
+	const horizon = config.MaxLogEntries
+	if len(usage.pending) <= horizon || newestID <= horizon {
+		return
+	}
+	oldest := newestID - horizon
+	for id := range usage.pending {
+		if id < oldest {
+			delete(usage.pending, id)
+		}
+	}
+}
+
 func (usage *usageSummary) addQuery(event dns.QueryEvent) {
 	usage.queries++
-	usage.requestBytes += uint64(maxInt(0, event.RequestSize))
+	usage.requestBytes += uint64(max(0, event.RequestSize))
 	queryType := strings.ToUpper(strings.TrimSpace(event.Type))
 	if queryType == "" {
 		queryType = "UNKNOWN"

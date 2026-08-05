@@ -41,26 +41,6 @@ func ReadDotEnv(paths ...string) (map[string]string, error) {
 	return values, nil
 }
 
-// LoadDotEnv loads a .env file without replacing variables already present in
-// the process environment. It is retained for callers that intentionally want
-// dotenv values exported into the current process; application configuration
-// can use ReadDotEnv to keep source precedence explicit and side-effect free.
-func LoadDotEnv(paths ...string) error {
-	values, err := ReadDotEnv(paths...)
-	if err != nil {
-		return err
-	}
-	for key, value := range values {
-		if _, exists := os.LookupEnv(key); exists {
-			continue
-		}
-		if err := os.Setenv(key, value); err != nil {
-			return fmt.Errorf("set %s: %w", key, err)
-		}
-	}
-	return nil
-}
-
 type lineScanner interface {
 	Scan() bool
 	Text() string

@@ -18,7 +18,67 @@ import (
 const (
 	fullLogoMinimumWidth = 92
 	maximumSuggestions   = 5
+
+	// Fallbacks for the frames rendered before the first tea.WindowSizeMsg.
+	defaultTerminalWidth  = 80
+	defaultTerminalHeight = 24
+
+	// The status report renders inside a bordered panel, so two of its rows are
+	// chrome rather than content.
+	statusPanelChromeRows = 2
 )
+
+// frame holds one screen's measured chrome. Rendering and scrolling both read it
+// so they always agree on how many rows are actually visible; deriving the
+// viewport from a hardcoded chrome height silently mismeasured whenever the
+// header stacked on a narrow terminal.
+type frame struct {
+	width      int
+	height     int
+	header     string
+	bottom     string
+	mainHeight int
+}
+
+// measureFrame renders the fixed chrome and reports the space left for the main
+// area. The bottom block is measured twice when the command bar is focused
+// because the suggestion card is only shown if it fits above the minimum main
+// area, and its own height depends on how many rows are left.
+func (model *Model) measureFrame() frame {
+	width := model.contentWidth()
+	height := model.contentHeight()
+
+	header := model.header(width)
+	bottom := model.bottomView(width, 0)
+	if model.mode == modeCommand {
+		const minimumMainHeight = 3
+		extraHeight := height - lipgloss.Height(header) - lipgloss.Height(bottom) - minimumMainHeight
+		if extraHeight >= 4 {
+			bottom = model.bottomView(width, min(maximumSuggestions, extraHeight-3))
+		}
+	}
+	return frame{
+		width:      width,
+		height:     height,
+		header:     header,
+		bottom:     bottom,
+		mainHeight: max(1, height-lipgloss.Height(header)-lipgloss.Height(bottom)),
+	}
+}
+
+// logRowCapacity is the number of query rows that fit below the runtime detail
+// strip and the table heading.
+func (model *Model) logRowCapacity(view frame) int {
+	chrome := lipgloss.Height(model.runtimeDetailView(view.width)) +
+		lipgloss.Height(output.LogHeader(view.width).Render(model.logHeader(view.width)))
+	return max(1, view.mainHeight-chrome)
+}
+
+// statusRowCapacity is the number of report lines visible inside the /status
+// panel.
+func (model *Model) statusRowCapacity(view frame) int {
+	return max(1, view.mainHeight-statusPanelChromeRows)
+}
 
 const fullLogo = ` _   _      _   ____  _
 | \ | | ___| |_/ ___|(_) _____   _____
@@ -38,34 +98,15 @@ type informationItem struct {
 }
 
 func (model *Model) View() string {
-	width := model.width
-	if width <= 0 {
-		width = 80
-	}
-	height := model.height
-	if height <= 0 {
-		height = 24
-	}
-
-	header := model.header(width)
-	baseBottom := model.bottomView(width, 0)
-	suggestionLimit := 0
-	if model.mode == modeCommand {
-		const minimumMainHeight = 3
-		extraHeight := height - lipgloss.Height(header) - lipgloss.Height(baseBottom) - minimumMainHeight
-		if extraHeight >= 4 {
-			suggestionLimit = minInt(maximumSuggestions, extraHeight-3)
-		}
-	}
-	bottom := model.bottomView(width, suggestionLimit)
-	mainHeight := height - lipgloss.Height(header) - lipgloss.Height(bottom)
-	if mainHeight < 1 {
-		mainHeight = 1
-	}
-	main := model.mainView(width, mainHeight)
-	view := strings.Join([]string{header, main, bottom}, "\n")
-	if lipgloss.Height(view) > height {
-		view = trimScreenMiddle(view, height, lipgloss.Height(header), lipgloss.Height(bottom))
+	screen := model.measureFrame()
+	view := strings.Join([]string{
+		screen.header,
+		model.mainView(screen),
+		screen.bottom,
+	}, "\n")
+	if lipgloss.Height(view) > screen.height {
+		view = trimScreenMiddle(view, screen.height,
+			lipgloss.Height(screen.header), lipgloss.Height(screen.bottom))
 	}
 	return view
 }
@@ -93,9 +134,9 @@ func (model *Model) header(width int) string {
 	if width >= fullLogoMinimumWidth {
 		logo = fullLogo
 	}
-	contentWidth := maxInt(1, output.ContentWidth(output.HeaderCardStyle, width))
+	contentWidth := max(1, output.ContentWidth(output.HeaderCardStyle, width))
 	_, infoWidth, _ := output.HeaderColumns(contentWidth, logo)
-	infoWidth = maxInt(1, infoWidth)
+	infoWidth = max(1, infoWidth)
 
 	network := fmt.Sprintf("%s @ %s", valueOr(snapshot.Adapter, "unknown"), valueOr(snapshot.ListenAddr, "not bound"))
 	probe := snapshot.Settings.LatencyCheckDomain + snapshot.Settings.LatencyCheckPath
@@ -149,7 +190,8 @@ func (model *Model) latencyLabel() string {
 	return "-"
 }
 
-func (model *Model) mainView(width, height int) string {
+func (model *Model) mainView(screen frame) string {
+	width, height := screen.width, screen.mainHeight
 	displayMode := model.mode
 	if displayMode == modeCommand {
 		displayMode = model.commandReturn
@@ -168,17 +210,13 @@ func (model *Model) mainView(width, height int) string {
 		return fitBlock(model.helpModalView(width), width, height)
 	}
 	if displayMode == modeStatus {
-		return model.statusView(width, height)
+		return model.statusView(screen)
 	}
 
 	details := model.runtimeDetailView(width)
 	header := output.LogHeader(width).Render(model.logHeader(width))
-	rows := height - lipgloss.Height(details) - lipgloss.Height(header)
-	if rows < 1 {
-		rows = 1
-	}
 	lines := []string{details, header}
-	start, end := model.visibleRange(rows)
+	start, end := model.visibleRange(model.logRowCapacity(screen))
 	if start == end {
 		lines = append(lines, output.MutedStyle.Render("No DNS queries yet - connect and the live log will appear here."))
 	} else {
@@ -200,7 +238,7 @@ func (model *Model) runtimeDetailView(width int) string {
 		{label: "Probe", value: snapshot.Settings.LatencyCheckDomain + snapshot.Settings.LatencyCheckPath},
 		{label: "Interval", value: intervalLabel(snapshot.Settings.LatencyInterval)},
 	}
-	innerWidth := maxInt(1, output.ContentWidth(output.DetailBarStyle, width))
+	innerWidth := max(1, output.ContentWidth(output.DetailBarStyle, width))
 	lines := renderInformationGrid(details, innerWidth, 20, 3, 10)
 	return output.DetailBar(width).Render(strings.Join(lines, "\n"))
 }
@@ -215,7 +253,7 @@ func (model *Model) notificationView(width int) string {
 	if strings.TrimSpace(message) == "" {
 		message = " "
 	}
-	message = clip(message, maxInt(1, width-2))
+	message = clip(message, max(1, width-2))
 	return output.Notification(width).Render(style.Render(message))
 }
 
@@ -223,7 +261,7 @@ func (model *Model) commandInputView(width int) string {
 	var value string
 	focused := model.mode == modeCommand
 	if focused {
-		value = renderBuffer(model.command, maxInt(1, width-6))
+		value = renderBuffer(model.command, max(1, width-6))
 	} else if model.busy {
 		value = model.operation + "..."
 	} else {
@@ -260,13 +298,13 @@ func (model *Model) suggestionView(width, limit int) string {
 		start = len(matches) - limit
 	}
 	end := start + limit
-	innerWidth := maxInt(1, output.ContentWidth(output.SuggestionStyle, width))
+	innerWidth := max(1, output.ContentWidth(output.SuggestionStyle, width))
 	rows := make([]string, 0, limit)
 	nameWidth := 0
 	for _, option := range matches {
-		nameWidth = maxInt(nameWidth, lipgloss.Width(option.name))
+		nameWidth = max(nameWidth, lipgloss.Width(option.name))
 	}
-	nameWidth = minInt(nameWidth, maxInt(4, innerWidth/4))
+	nameWidth = min(nameWidth, max(4, innerWidth/4))
 	counterWidth := len(fmt.Sprintf("[%d/%d]", len(matches), len(matches)))
 	for index := start; index < end; index++ {
 		option := matches[index]
@@ -277,7 +315,7 @@ func (model *Model) suggestionView(width, limit int) string {
 		counter := fmt.Sprintf("[%d/%d]", index+1, len(matches))
 		descriptionWidth := innerWidth - 1 - nameWidth - counterWidth - output.GridColumnGap*3
 		if descriptionWidth < 1 {
-			compactWidth := maxInt(1, innerWidth-1-counterWidth-output.GridColumnGap*2)
+			compactWidth := max(1, innerWidth-1-counterWidth-output.GridColumnGap*2)
 			name := fit(option.name, compactWidth)
 			if index == selected {
 				name = output.CommandPromptStyle.Render(name)
@@ -317,12 +355,12 @@ func (model *Model) helpView(width int) string {
 		segments = []string{"y confirm exit", "n / Esc / Enter cancel"}
 	}
 	text := strings.Join(segments, output.GridSeparator())
-	return output.Footer(width).Render(output.HelpStyle.Render(clip(text, maxInt(1, width-2))))
+	return output.Footer(width).Render(output.HelpStyle.Render(clip(text, max(1, width-2))))
 }
 
 func (model *Model) settingsView(width int) string {
 	labels := [...]string{"DoH endpoint", "Latency interval", "Latency-check domain", "Latency API path"}
-	innerWidth := maxInt(1, output.ContentWidth(output.SettingsStyle, width))
+	innerWidth := max(1, output.ContentWidth(output.SettingsStyle, width))
 	lines := []string{output.SectionTitleStyle.Render("SETTINGS"), ""}
 	for index, label := range labels {
 		value := model.settings.fields[index]
@@ -335,7 +373,7 @@ func (model *Model) settingsView(width int) string {
 }
 
 func renderSettingsField(label string, value textBuffer, active bool, width int) []string {
-	width = maxInt(1, width)
+	width = max(1, width)
 	marker := " "
 	if active {
 		marker = output.CommandPromptStyle.Render(">")
@@ -343,12 +381,12 @@ func renderSettingsField(label string, value textBuffer, active bool, width int)
 
 	const inlineFieldMinimumWidth = 42
 	if width < inlineFieldMinimumWidth {
-		indentWidth := minInt(width, 1+output.GridColumnGap)
-		labelWidth := maxInt(1, width-indentWidth)
+		indentWidth := min(width, 1+output.GridColumnGap)
+		labelWidth := max(1, width-indentWidth)
 		labelLine := output.JoinGridColumns(marker, fit(label+":", labelWidth))
 		labelLine = fit(labelLine, width)
 
-		valueWidth := maxInt(1, width-indentWidth)
+		valueWidth := max(1, width-indentWidth)
 		fieldValue := value.String()
 		if active {
 			fieldValue = renderBuffer(value, valueWidth)
@@ -359,9 +397,9 @@ func renderSettingsField(label string, value textBuffer, active bool, width int)
 		return []string{fit(labelLine, width), fit(valueLine, width)}
 	}
 
-	fieldWidth := maxInt(1, width-1-output.GridColumnGap)
-	labelWidth := minInt(22, maxInt(14, fieldWidth/3))
-	valueWidth := maxInt(1, fieldWidth-labelWidth-output.GridColumnGap)
+	fieldWidth := max(1, width-1-output.GridColumnGap)
+	labelWidth := min(22, max(14, fieldWidth/3))
+	valueWidth := max(1, fieldWidth-labelWidth-output.GridColumnGap)
 	fieldValue := value.String()
 	if active {
 		fieldValue = renderBuffer(value, valueWidth)
@@ -376,7 +414,7 @@ func renderSettingsField(label string, value textBuffer, active bool, width int)
 }
 
 func (model *Model) helpModalView(width int) string {
-	innerWidth := maxInt(1, output.ContentWidth(output.ModalStyle, width))
+	innerWidth := max(1, output.ContentWidth(output.ModalStyle, width))
 	commands := []commandOption{
 		{name: "/connect", description: "start the encrypted DNS proxy"},
 		{name: "/disconnect", description: "restore managed DNS"},
@@ -388,10 +426,10 @@ func (model *Model) helpModalView(width int) string {
 	}
 	nameWidth := 0
 	for _, command := range commands {
-		nameWidth = maxInt(nameWidth, lipgloss.Width(command.name))
+		nameWidth = max(nameWidth, lipgloss.Width(command.name))
 	}
-	nameWidth = minInt(nameWidth, maxInt(1, innerWidth/3))
-	descriptionWidth := maxInt(1, innerWidth-nameWidth-output.GridColumnGap)
+	nameWidth = min(nameWidth, max(1, innerWidth/3))
+	descriptionWidth := max(1, innerWidth-nameWidth-output.GridColumnGap)
 	lines := []string{output.SectionTitleStyle.Render("COMMANDS"), ""}
 	for _, command := range commands {
 		lines = append(lines, output.JoinGridColumns(
@@ -408,7 +446,7 @@ type logLayout struct {
 }
 
 func queryLogLayout(width int) logLayout {
-	contentWidth := maxInt(1, output.ContentWidth(output.LogRowStyle, width))
+	contentWidth := max(1, output.ContentWidth(output.LogRowStyle, width))
 	var headings []string
 	var widths []int
 	switch {
@@ -431,7 +469,7 @@ func queryLogLayout(width int) logLayout {
 			fixed += columnWidth
 		}
 	}
-	widths[2] = maxInt(1, contentWidth-fixed)
+	widths[2] = max(1, contentWidth-fixed)
 	return logLayout{headings: headings, widths: widths}
 }
 
@@ -459,7 +497,7 @@ func (model *Model) logRow(width int, event dns.QueryEvent) string {
 		values = append(values, event.Client)
 	}
 	if len(layout.headings) >= 7 {
-		values = append(values, fmt.Sprintf("%s/%s", compactBytes(uint64(maxInt(0, event.RequestSize))), compactBytes(uint64(maxInt(0, event.ResponseSize)))))
+		values = append(values, fmt.Sprintf("%s/%s", compactBytes(uint64(max(0, event.RequestSize))), compactBytes(uint64(max(0, event.ResponseSize)))))
 	}
 	return formatColumns(values, layout.widths)
 }
@@ -492,23 +530,19 @@ func queryStatusLabel(event dns.QueryEvent) string {
 	}
 }
 
-func (model *Model) statusView(width, height int) string {
-	if height < 3 {
-		return fitBlock(strings.Join(model.statusLines(width), "\n"), width, height)
+func (model *Model) statusView(screen frame) string {
+	lines := model.statusLines(screen.width)
+	if screen.mainHeight < 3 {
+		return fitBlock(strings.Join(lines, "\n"), screen.width, screen.mainHeight)
 	}
-	lines := model.statusLines(width)
-	visibleRows := height - 2
-	maximumStart := maxInt(0, len(lines)-visibleRows)
-	start := model.statusScroll
-	if start > maximumStart {
-		start = maximumStart
-	}
-	end := minInt(len(lines), start+visibleRows)
+	visibleRows := model.statusRowCapacity(screen)
+	start := min(model.statusScroll, max(0, len(lines)-visibleRows))
+	end := min(len(lines), start+visibleRows)
 	visible := append([]string(nil), lines[start:end]...)
 	for len(visible) < visibleRows {
 		visible = append(visible, "")
 	}
-	return output.StatusPanel(width).Render(strings.Join(visible, "\n"))
+	return output.StatusPanel(screen.width).Render(strings.Join(visible, "\n"))
 }
 
 func (model *Model) statusLines(width int) []string {
@@ -518,7 +552,7 @@ func (model *Model) statusLines(width int) []string {
 	if stats.Received < queries {
 		stats.Received = queries
 	}
-	blocked := minUint64(model.usage.blocked, stats.Succeeded)
+	blocked := min(model.usage.blocked, stats.Succeeded)
 	passed := stats.Succeeded - blocked
 	completed := stats.Succeeded + stats.Failed + stats.Dropped
 	pending := subtractUint64(stats.Received, completed)
@@ -532,7 +566,7 @@ func (model *Model) statusLines(width int) []string {
 		startedAt = time.Now()
 	}
 	state, _ := connectionState(snapshot)
-	innerWidth := maxInt(1, output.ContentWidth(output.SettingsStyle, width))
+	innerWidth := max(1, output.ContentWidth(output.SettingsStyle, width))
 	lines := []string{output.SectionTitleStyle.Render("NETSIEVE STATUS")}
 
 	runtimeItems := []informationItem{
@@ -616,11 +650,11 @@ func chartBodyLines(metrics []metric, width int) []string {
 		if item.value > maximum {
 			maximum = item.value
 		}
-		labelWidth = maxInt(labelWidth, lipgloss.Width(item.label))
+		labelWidth = max(labelWidth, lipgloss.Width(item.label))
 	}
-	labelWidth = minInt(labelWidth, maxInt(8, width/3))
+	labelWidth = min(labelWidth, max(8, width/3))
 	countWidth := len(fmt.Sprintf("%d", maximum))
-	barWidth := maxInt(1, width-labelWidth-countWidth-output.GridColumnGap*2)
+	barWidth := max(1, width-labelWidth-countWidth-output.GridColumnGap*2)
 	lines := make([]string, 0, len(metrics))
 	for _, item := range metrics {
 		filled := 0
@@ -630,7 +664,7 @@ func chartBodyLines(metrics []metric, width int) []string {
 				filled = 1
 			}
 		}
-		bar := strings.Repeat("#", filled) + strings.Repeat(".", maxInt(0, barWidth-filled))
+		bar := strings.Repeat("#", filled) + strings.Repeat(".", max(0, barWidth-filled))
 		lines = append(lines, output.JoinGridColumns(
 			fit(item.label, labelWidth),
 			fitRight(fmt.Sprintf("%d", item.value), countWidth),
@@ -652,7 +686,7 @@ func renderInformationGrid(
 	items []informationItem,
 	width, minColumnWidth, maxColumns, labelWidth int,
 ) []string {
-	width = maxInt(1, width)
+	width = max(1, width)
 	columns := output.ResponsiveGridColumns(width, minColumnWidth, maxColumns)
 	if len(items) == 0 {
 		return []string{strings.Repeat(" ", width)}
@@ -674,9 +708,9 @@ func renderInformationGrid(
 }
 
 func renderInformationCell(item informationItem, width, preferredLabelWidth int) string {
-	width = maxInt(1, width)
+	width = max(1, width)
 	label := strings.TrimSpace(item.label) + ":"
-	labelWidth := minInt(preferredLabelWidth, maxInt(1, width-output.GridColumnGap-1))
+	labelWidth := min(preferredLabelWidth, max(1, width-output.GridColumnGap-1))
 	valueWidth := width - labelWidth - output.GridColumnGap
 	if valueWidth < 1 {
 		return fit(label+" "+item.value, width)
@@ -687,7 +721,7 @@ func renderInformationCell(item informationItem, width, preferredLabelWidth int)
 	if item.renderValue != nil {
 		renderedValue = item.renderValue(value)
 	}
-	valuePadding := strings.Repeat(" ", maxInt(0, valueWidth-lipgloss.Width(value)))
+	valuePadding := strings.Repeat(" ", max(0, valueWidth-lipgloss.Width(value)))
 	return fit(label, labelWidth) + output.GridSeparator() + renderedValue + valuePadding
 }
 
@@ -700,10 +734,10 @@ func (model *Model) displayedStats() dns.Stats {
 		Failed:    subtractUint64(current.Failed, baseline.Failed),
 		Dropped:   subtractUint64(current.Dropped, baseline.Dropped),
 	}
-	stats.Received = maxUint64(stats.Received, model.displayedQueryTotal())
-	stats.Succeeded = maxUint64(stats.Succeeded, model.usage.passed+model.usage.blocked)
-	stats.Failed = maxUint64(stats.Failed, model.usage.failed)
-	stats.Dropped = maxUint64(stats.Dropped, model.usage.dropped)
+	stats.Received = max(stats.Received, model.displayedQueryTotal())
+	stats.Succeeded = max(stats.Succeeded, model.usage.passed+model.usage.blocked)
+	stats.Failed = max(stats.Failed, model.usage.failed)
+	stats.Dropped = max(stats.Dropped, model.usage.dropped)
 	if stats.Succeeded+stats.Failed+stats.Dropped > stats.Received {
 		stats.Succeeded = model.usage.passed + model.usage.blocked
 		stats.Failed = model.usage.failed
@@ -713,7 +747,7 @@ func (model *Model) displayedStats() dns.Stats {
 }
 
 func (model *Model) displayedQueryTotal() uint64 {
-	return maxUint64(subtractUint64(model.snapshot.QueryTotal, model.eventBaseline), model.usage.queries)
+	return max(subtractUint64(model.snapshot.QueryTotal, model.eventBaseline), model.usage.queries)
 }
 
 func (model *Model) visibleRange(rows int) (int, int) {
@@ -737,16 +771,15 @@ func (model *Model) visibleRange(rows int) (int, int) {
 	end := start + rows
 	if end > len(model.logs) {
 		end = len(model.logs)
-		start = maxInt(0, end-rows)
+		start = max(0, end-rows)
 	}
 	return start, end
 }
 
+// logViewportHeight is the page-scroll step, measured from the frame that is
+// actually on screen rather than from an assumed chrome height.
 func (model *Model) logViewportHeight() int {
-	if model.height <= 0 {
-		return 8
-	}
-	return maxInt(1, model.height-12)
+	return model.logRowCapacity(model.measureFrame())
 }
 
 func renderBuffer(buffer textBuffer, width int) string {
@@ -765,7 +798,7 @@ func fit(value string, width int) string {
 		return ""
 	}
 	value = clip(value, width)
-	return value + strings.Repeat(" ", maxInt(0, width-lipgloss.Width(value)))
+	return value + strings.Repeat(" ", max(0, width-lipgloss.Width(value)))
 }
 
 func fitRight(value string, width int) string {
@@ -773,7 +806,7 @@ func fitRight(value string, width int) string {
 		return ""
 	}
 	value = clip(value, width)
-	return strings.Repeat(" ", maxInt(0, width-lipgloss.Width(value))) + value
+	return strings.Repeat(" ", max(0, width-lipgloss.Width(value))) + value
 }
 
 func clip(value string, width int) string {
@@ -815,10 +848,10 @@ func fitBlock(value string, width, height int) string {
 			lines[index] = clip(lines[index], width)
 			continue
 		}
-		lines[index] += strings.Repeat(" ", maxInt(0, width-lineWidth))
+		lines[index] += strings.Repeat(" ", max(0, width-lineWidth))
 	}
 	for len(lines) < height {
-		lines = append(lines, strings.Repeat(" ", maxInt(0, width)))
+		lines = append(lines, strings.Repeat(" ", max(0, width)))
 	}
 	return strings.Join(lines, "\n")
 }
@@ -896,45 +929,17 @@ func subtractUint64(value, baseline uint64) uint64 {
 	return value - baseline
 }
 
-func minUint64(left, right uint64) uint64 {
-	if left < right {
-		return left
-	}
-	return right
-}
-
-func maxUint64(left, right uint64) uint64 {
-	if left > right {
-		return left
-	}
-	return right
-}
-
-func minInt(left, right int) int {
-	if left < right {
-		return left
-	}
-	return right
-}
-
-func maxInt(left, right int) int {
-	if left > right {
-		return left
-	}
-	return right
-}
-
 func trimScreenMiddle(view string, height, headerHeight, bottomHeight int) string {
 	lines := strings.Split(view, "\n")
 	if height <= 0 || len(lines) <= height {
 		return view
 	}
-	keepHeader := minInt(headerHeight, height)
-	keepBottom := minInt(bottomHeight, maxInt(0, height-keepHeader))
-	keepMiddle := maxInt(0, height-keepHeader-keepBottom)
+	keepHeader := min(headerHeight, height)
+	keepBottom := min(bottomHeight, max(0, height-keepHeader))
+	keepMiddle := max(0, height-keepHeader-keepBottom)
 	trimmed := append([]string(nil), lines[:keepHeader]...)
 	middleStart := keepHeader
-	middleEnd := minInt(len(lines)-keepBottom, middleStart+keepMiddle)
+	middleEnd := min(len(lines)-keepBottom, middleStart+keepMiddle)
 	trimmed = append(trimmed, lines[middleStart:middleEnd]...)
 	if keepBottom > 0 {
 		trimmed = append(trimmed, lines[len(lines)-keepBottom:]...)

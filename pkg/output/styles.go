@@ -4,15 +4,37 @@ package output
 
 import "github.com/charmbracelet/lipgloss"
 
+// Brand tokens. Crail, Cloudy, Pampas, and White are the documented NetSieve
+// palette; the state colors below are derived from them so semantic meaning is
+// carried by hue rather than by weight alone.
 const (
-	colorPrimary   = lipgloss.Color("#C15F3C") // Crail
-	colorSecondary = lipgloss.Color("#B1ADA1") // Cloudy
-	colorText      = lipgloss.Color("#F4F3EE") // Pampas
-	colorMuted     = lipgloss.Color("#B1ADA1") // Cloudy
-	colorBorder    = lipgloss.Color("#B1ADA1") // Cloudy
-	colorSuccess   = lipgloss.Color("#C15F3C") // Crail
-	colorError     = lipgloss.Color("#C15F3C") // Crail
-	colorWarning   = lipgloss.Color("#B1ADA1") // Cloudy
+	crail       = "#C15F3C"
+	crailDeep   = "#8C3F26" // Crail darkened for legibility on light terminals
+	cloudy      = "#B1ADA1"
+	cloudyDeep  = "#6F6C64" // Cloudy darkened for legibility on light terminals
+	pampas      = "#F4F3EE"
+	ink         = "#2B2A27" // Pampas inverted, used as light-terminal body text
+	white       = "#FFFFFF"
+	successLeaf = "#5F8C3F"
+	successDeep = "#3F6127"
+	warningGold = "#C1913C"
+	warningDeep = "#8C6526"
+)
+
+// Every color is adaptive: a fixed light foreground such as Pampas is invisible
+// on a light-background terminal, which made whole sections of the interface
+// unreadable. Lip Gloss picks the Dark or Light variant from the detected
+// terminal background.
+var (
+	colorPrimary   = lipgloss.AdaptiveColor{Dark: crail, Light: crailDeep}
+	colorSecondary = lipgloss.AdaptiveColor{Dark: cloudy, Light: cloudyDeep}
+	colorText      = lipgloss.AdaptiveColor{Dark: pampas, Light: ink}
+	colorMuted     = lipgloss.AdaptiveColor{Dark: cloudy, Light: cloudyDeep}
+	colorBorder    = lipgloss.AdaptiveColor{Dark: cloudy, Light: cloudyDeep}
+	colorInverse   = lipgloss.AdaptiveColor{Dark: white, Light: white}
+	colorSuccess   = lipgloss.AdaptiveColor{Dark: successLeaf, Light: successDeep}
+	colorError     = lipgloss.AdaptiveColor{Dark: crail, Light: crailDeep}
+	colorWarning   = lipgloss.AdaptiveColor{Dark: warningGold, Light: warningDeep}
 )
 
 var (
@@ -40,13 +62,13 @@ var (
 
 	ConnectedBadgeStyle = lipgloss.NewStyle().
 				Bold(true).
-				Foreground(lipgloss.Color("#FFFFFF")).
+				Foreground(colorInverse).
 				Background(colorSuccess).
 				Padding(0, 1)
 
 	DisconnectedBadgeStyle = lipgloss.NewStyle().
 				Bold(true).
-				Foreground(lipgloss.Color("#FFFFFF")).
+				Foreground(colorInverse).
 				Background(colorSecondary).
 				Padding(0, 1)
 
@@ -71,7 +93,7 @@ var (
 
 	SelectedLogRowStyle = LogRowStyle.Copy().
 				Bold(true).
-				Foreground(lipgloss.Color("#FFFFFF")).
+				Foreground(colorInverse).
 				Background(colorPrimary)
 
 	CommandBoxStyle = lipgloss.NewStyle().
@@ -137,12 +159,12 @@ func HeaderCard(width int) lipgloss.Style {
 
 // Logo returns a width-constrained logo column style.
 func Logo(width int) lipgloss.Style {
-	return LogoStyle.Copy().Width(nonNegative(width))
+	return LogoStyle.Copy().Width(max(0, width))
 }
 
 // InfoPanel returns a width-constrained status information column style.
 func InfoPanel(width int) lipgloss.Style {
-	return lipgloss.NewStyle().Width(nonNegative(width)).Foreground(colorText)
+	return lipgloss.NewStyle().Width(max(0, width)).Foreground(colorText)
 }
 
 // StatusBadge returns the connected or disconnected status badge style.
