@@ -414,7 +414,12 @@ func (manager *Manager) run(ctx context.Context, name string, args ...string) ([
 	output, err := manager.runner.Run(commandCtx, name, args...)
 	if err != nil {
 		if commandCtx.Err() != nil {
-			return output, fmt.Errorf("%s: %w", name, commandCtx.Err())
+			// A timeout here is usually an authorization prompt rather than a
+			// slow command: resolvectl, networksetup, and netsh all block on
+			// one when the caller lacks privileges, and NetSieve has no way to
+			// answer it.
+			return output, fmt.Errorf("%s: %w (it may be waiting for authorization; %s)",
+				name, commandCtx.Err(), platform.ElevationHint())
 		}
 		return output, explainCommandError(name, err)
 	}

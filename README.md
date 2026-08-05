@@ -131,8 +131,9 @@ variables: `NETSIEVE_DOH_URL`, `NETSIEVE_LATENCY_INTERVAL`,
 `NETSIEVE_LATENCY_DOMAIN`, `NETSIEVE_LATENCY_PATH`, `NETSIEVE_LISTEN_ADDR`,
 `NETSIEVE_SETTINGS_PATH`, `NETSIEVE_BOOTSTRAP_DNS`, `NETSIEVE_BLOCK_ENABLED`,
 `NETSIEVE_BLOCK_MODE`, `NETSIEVE_BLOCK_SOURCES`,
-`NETSIEVE_BLOCK_REFRESH_INTERVAL`, and `NETSIEVE_ASCII`. The legacy
-`NETSIEVE_HEALTH_DOMAIN` name is accepted as an alias for the latency host.
+`NETSIEVE_BLOCK_REFRESH_INTERVAL`, `NETSIEVE_ASCII`, and `NETSIEVE_BACKGROUND`.
+The legacy `NETSIEVE_HEALTH_DOMAIN` name is accepted as an alias for the
+latency host.
 
 Flags:
 
@@ -239,7 +240,10 @@ the full ASCII logo appears at 92 and stacks below 34. On wide terminals the
 the upstream resolver.
 
 Colors are adaptive, so the interface stays readable on light-background
-terminals. `NO_COLOR` and `TERM=dumb` are honoured, and `NETSIEVE_ASCII=1`
+terminals. The background is taken from `NETSIEVE_BACKGROUND` (`dark` or
+`light`) or from `COLORFGBG`, and defaults to dark; both are resolved from the
+environment rather than by querying the terminal, which would otherwise block
+the first frame. `NO_COLOR` and `TERM=dumb` are honoured, and `NETSIEVE_ASCII=1`
 switches to a plain-ASCII border set for terminals or fonts that cannot render
 box-drawing characters. The UI tokens are documented in
 [`docs/color-palette.md`](./docs/color-palette.md).

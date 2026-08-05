@@ -39,6 +39,11 @@ weight alone.
 - A non-UTF-8 locale (`LC_ALL`, `LC_CTYPE`, or `LANG`) selects the ASCII border
   set automatically. Windows does not use these variables and is treated as
   capable unless `NETSIEVE_ASCII` says otherwise.
+- `NETSIEVE_BACKGROUND=dark|light` pins the background. When it is unset,
+  `COLORFGBG` is parsed; failing that, dark is assumed. The background is never
+  discovered by querying the terminal: Lip Gloss answers that question with an
+  OSC 11 query and waits up to five seconds for a reply, which would stall the
+  first frame on a terminal that does not respond.
 
 Detection lives in [`pkg/output/theme.go`](../pkg/output/theme.go); the shared
 styles are rebuilt from the detected theme so no view needs a capability check of

@@ -41,6 +41,11 @@ func Run(args []string, stdout, stderr io.Writer) (runErr error) {
 		return err
 	}
 
+	// Capture signals before anything slow happens, so an interrupt during
+	// startup reaches the safe-shutdown path instead of killing the process.
+	relay := startSignalRelay()
+	defer relay.Stop()
+
 	controller, err := newController(opts)
 	if err != nil {
 		return err
@@ -64,8 +69,7 @@ func Run(args []string, stdout, stderr io.Writer) (runErr error) {
 		tea.WithInput(os.Stdin),
 		tea.WithOutput(stdout),
 	)
-	relay := startSignalRelay(program)
-	defer relay.Stop()
+	relay.Attach(program)
 
 	_, runErr = program.Run()
 	relay.Stop()

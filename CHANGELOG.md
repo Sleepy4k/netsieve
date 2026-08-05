@@ -50,4 +50,14 @@ All notable changes to NetSieve are recorded here. The format follows
 - `go.mod` recorded `golang.org/x/sys` as indirect although it is imported
   directly.
 - Permission and missing-tool failures now explain that elevated privileges (or
-  systemd-resolved on Linux) are required.
+  systemd-resolved on Linux) are required. A timed-out platform command says so
+  too, since that is almost always an authorization prompt NetSieve cannot
+  answer rather than a slow command.
+- Interrupt and termination signals are captured before startup work begins.
+  Previously a Ctrl+C or SIGTERM sent while the terminal was still being probed
+  killed the process outright instead of reaching the safe-shutdown path.
+- The terminal colour profile and background are resolved from the environment
+  rather than discovered lazily, so styling never triggers a blocking terminal
+  query.
+- `Snapshot` reported zero blocked queries and no cache activity, because the
+  counter accumulator was never extended for the new fields.
