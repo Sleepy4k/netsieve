@@ -1,4 +1,4 @@
-package cmd
+package app
 
 import (
 	"fmt"
@@ -34,7 +34,7 @@ func TestResolveSettingsPrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resolved, _, err := resolveSettings(parsed)
+	resolved, _, err := resolveSettings(parsed, os.LookupEnv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,10 +55,10 @@ func TestParseOptionsTracksExplicitListenOverride(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !parsed.listenSet || parsed.listenAddr != "127.0.0.1:5353" {
+	if !parsed.isSet(flagListen) || parsed.listenAddr != "127.0.0.1:5353" {
 		t.Fatalf("parsed = %+v", parsed)
 	}
-	resolved := applyEnvironmentOptions(parsed)
+	resolved := applyEnvironmentOptions(parsed, os.LookupEnv)
 	if resolved.listenAddr != "127.0.0.1:5353" {
 		t.Fatalf("CLI listen overridden by environment: %q", resolved.listenAddr)
 	}
@@ -70,7 +70,7 @@ func TestEnvironmentListenAddress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resolved := applyEnvironmentOptions(parsed)
+	resolved := applyEnvironmentOptions(parsed, os.LookupEnv)
 	if resolved.listenAddr != "127.0.0.1:5454" {
 		t.Fatalf("listenAddr = %q", resolved.listenAddr)
 	}
@@ -114,8 +114,8 @@ NETSIEVE_SETTINGS_PATH=%s
 	if err != nil {
 		t.Fatal(err)
 	}
-	parsed = applyEnvironmentOptionsWithLookup(parsed, lookup)
-	resolved, store, err := resolveSettingsWithLookup(parsed, lookup)
+	parsed = applyEnvironmentOptions(parsed, lookup)
+	resolved, store, err := resolveSettings(parsed, lookup)
 	if err != nil {
 		t.Fatal(err)
 	}
