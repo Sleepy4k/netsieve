@@ -740,12 +740,18 @@ func (controller *Controller) startRelay(source proxy, eventBase uint64) *eventR
 	return relay
 }
 
+// addStats accumulates counters across proxy replacements so a settings change
+// does not appear to reset the session's totals.
 func addStats(left, right dns.Stats) dns.Stats {
 	return dns.Stats{
 		Received:  left.Received + right.Received,
 		Succeeded: left.Succeeded + right.Succeeded,
+		Blocked:   left.Blocked + right.Blocked,
 		Failed:    left.Failed + right.Failed,
 		Dropped:   left.Dropped + right.Dropped,
+		// The cache belongs to the live proxy, so its counters are taken from
+		// the current snapshot rather than summed with a replaced proxy's.
+		Cache: right.Cache,
 	}
 }
 

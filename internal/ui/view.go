@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"netsieve/internal/blocklist"
 	"netsieve/internal/dns"
 	"netsieve/internal/proxy"
 	"netsieve/pkg/output"
@@ -206,7 +207,7 @@ func (model *Model) mainView(screen frame) string {
 		return fitBlock(model.settingsView(width), width, height)
 	}
 	if model.helpOpen {
-		return fitBlock(model.helpModalView(width), width, height)
+		return fitBlock(model.helpModalView(screen), width, height)
 	}
 	if displayMode == modeStatus {
 		return model.statusView(screen)
@@ -416,25 +417,83 @@ func renderSettingsField(label string, value textBuffer, active bool, width int)
 
 // helpModalView renders the same command table the suggestion bar completes
 // from, so a new command cannot appear in one and be missing from the other.
-func (model *Model) helpModalView(width int) string {
-	innerWidth := max(1, output.ContentWidth(output.ModalStyle, width))
-	nameWidth := 0
-	for _, command := range commandOptions {
-		nameWidth = max(nameWidth, lipgloss.Width(command.display()))
-	}
-	nameWidth = min(nameWidth, max(1, innerWidth/2))
-	descriptionWidth := max(1, innerWidth-nameWidth-output.GridColumnGap)
-	lines := []string{output.SectionTitleStyle.Render("COMMANDS"), ""}
-	for _, command := range commandOptions {
-		lines = append(lines, output.JoinGridColumns(
-			fit(command.display(), nameWidth),
-			fit(command.description, descriptionWidth),
-		))
-	}
-	lines = append(lines, "", output.MutedStyle.Render(clip(
+//
+// The modal has no scrollbar, so on a short terminal it sheds its explanatory
+// note and then its spacing rather than letting the command list be clipped:
+// a hidden command is worse than a cramped one.
+func (model *Model) helpModalView(screen frame) string {
+	style := output.Modal(screen.width)
+	innerWidth := max(1, output.ContentWidth(output.ModalStyle, screen.width))
+	budget := max(1, screen.mainHeight-style.GetVerticalFrameSize())
+
+	// One heading row is always present, so the command grid gets what is left.
+	cells := output.ResponsiveGridColumns(innerWidth, helpMinimumCellWidth,
+		helpColumnCount(len(commandOptions), budget-1))
+	commands := renderHelpGrid(commandOptions, cells)
+
+	lines := append([]string{output.SectionTitleStyle.Render("COMMANDS"), ""}, commands...)
+	note := output.MutedStyle.Render(clip(
 		"Filtering works at the DNS layer: a blocked domain is never resolved. "+
-			"Hiding page elements and pop-ups needs a browser extension.", innerWidth)))
-	return output.Modal(width).Render(strings.Join(lines, "\n"))
+			"Hiding page elements and pop-ups needs a browser extension.", innerWidth))
+
+	switch {
+	case len(lines)+2 <= budget:
+		lines = append(lines, "", note)
+	case len(lines) > budget:
+		// Drop the spacer under the heading before losing a command.
+		lines = append(lines[:1], commands...)
+	}
+	if len(lines) > budget {
+		style = style.Padding(0, 2)
+	}
+	return style.Render(strings.Join(lines, "\n"))
+}
+
+// helpMinimumCellWidth is the narrowest a command cell may become before the
+// grid falls back to fewer columns.
+const helpMinimumCellWidth = 30
+
+// helpColumnCount is the fewest columns whose rows fit the available height.
+// The modal cannot scroll, so a short terminal gets a denser grid rather than a
+// list with its last commands cut off.
+func helpColumnCount(commands, budget int) int {
+	const maximumColumns = 3
+	for columns := 1; columns < maximumColumns; columns++ {
+		if (commands+columns-1)/columns <= budget {
+			return columns
+		}
+	}
+	return maximumColumns
+}
+
+func renderHelpGrid(options []commandOption, cells []int) []string {
+	if len(cells) == 0 {
+		return nil
+	}
+	nameWidth := 0
+	for _, option := range options {
+		nameWidth = max(nameWidth, lipgloss.Width(option.display()))
+	}
+	nameWidth = min(nameWidth, max(1, cells[0]/2))
+
+	rows := make([]string, 0, (len(options)+len(cells)-1)/len(cells))
+	for start := 0; start < len(options); start += len(cells) {
+		row := make([]string, len(cells))
+		for column, cellWidth := range cells {
+			index := start + column
+			if index >= len(options) {
+				row[column] = strings.Repeat(" ", cellWidth)
+				continue
+			}
+			descriptionWidth := max(1, cellWidth-nameWidth-output.GridColumnGap)
+			row[column] = output.JoinGridColumns(
+				fit(options[index].display(), nameWidth),
+				fit(options[index].description, descriptionWidth),
+			)
+		}
+		rows = append(rows, output.JoinGridColumns(row...))
+	}
+	return rows
 }
 
 // logColumn is one query-log column. Exactly one column is flexible and
@@ -687,7 +746,7 @@ func (model *Model) blockingItems(stats dns.Stats) []informationItem {
 
 	items := []informationItem{
 		{label: "Filtering", value: onOff(blocking.Enabled)},
-		{label: "Block mode", value: string(blocking.Mode)},
+		{label: "Block mode", value: valueOr(string(blocking.Mode), string(blocklist.DefaultMode))},
 		{label: "Deny rules", value: fmt.Sprintf("%d", blocking.Deny)},
 		{label: "Allow rules", value: fmt.Sprintf("%d", blocking.Allow)},
 		{label: "Blocked by rules", value: fmt.Sprintf("%d", stats.Blocked)},
@@ -695,7 +754,7 @@ func (model *Model) blockingItems(stats dns.Stats) []informationItem {
 		{label: "Rules loaded", value: relativeTime(blocking.LoadedAt)},
 		{label: "Cache", value: cacheLabel(cache)},
 		{label: "Cache hit rate", value: fmt.Sprintf("%.1f%%", cacheRate)},
-		{label: "Served from cache", value: fmt.Sprintf("%d", model.usage.cached)},
+		{label: "Cache answers", value: fmt.Sprintf("%d", model.usage.cached)},
 	}
 	// Cosmetic rules hide page elements, which needs the page. Reporting the
 	// count is how a user learns that part of a list is not being enforced,

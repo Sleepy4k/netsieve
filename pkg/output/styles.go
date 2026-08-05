@@ -37,120 +37,149 @@ var (
 	colorWarning   = lipgloss.AdaptiveColor{Dark: warningGold, Light: warningDeep}
 )
 
+// Shared styles. They are rebuilt by Apply so a detected terminal theme can
+// change the border set without every view having to ask about it.
 var (
+	HeaderCardStyle        lipgloss.Style
+	LogoStyle              lipgloss.Style
+	InfoLabelStyle         lipgloss.Style
+	InfoValueStyle         lipgloss.Style
+	SectionTitleStyle      lipgloss.Style
+	ConnectedBadgeStyle    lipgloss.Style
+	DisconnectedBadgeStyle lipgloss.Style
+	LogHeaderStyle         lipgloss.Style
+	LogRowStyle            lipgloss.Style
+	DetailBarStyle         lipgloss.Style
+	SelectedLogRowStyle    lipgloss.Style
+	CommandBoxStyle        lipgloss.Style
+	CommandPromptStyle     lipgloss.Style
+	FooterStyle            lipgloss.Style
+	NotificationStyle      lipgloss.Style
+	HelpStyle              lipgloss.Style
+	ErrorStyle             lipgloss.Style
+	SuccessStyle           lipgloss.Style
+	WarningStyle           lipgloss.Style
+	ModalStyle             lipgloss.Style
+	SettingsStyle          lipgloss.Style
+	MutedStyle             lipgloss.Style
+	SuggestionStyle        lipgloss.Style
+)
+
+// buildStyles constructs every shared style from one border set.
+func buildStyles(set borders) {
 	HeaderCardStyle = lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
-			BorderForeground(colorBorder).
-			Foreground(colorText).
-			Padding(0, 1)
+		Border(set.card).
+		BorderForeground(colorBorder).
+		Foreground(colorText).
+		Padding(0, 1)
 
 	LogoStyle = lipgloss.NewStyle().
-			Bold(true).
-			Foreground(colorPrimary).
-			Align(lipgloss.Left)
+		Bold(true).
+		Foreground(colorPrimary).
+		Align(lipgloss.Left)
 
 	InfoLabelStyle = lipgloss.NewStyle().
-			Foreground(colorMuted)
+		Foreground(colorMuted)
 
 	InfoValueStyle = lipgloss.NewStyle().
-			Bold(true).
-			Foreground(colorText)
+		Bold(true).
+		Foreground(colorText)
 
 	SectionTitleStyle = lipgloss.NewStyle().
-				Bold(true).
-				Foreground(colorPrimary)
+		Bold(true).
+		Foreground(colorPrimary)
 
 	ConnectedBadgeStyle = lipgloss.NewStyle().
-				Bold(true).
-				Foreground(colorInverse).
-				Background(colorSuccess).
-				Padding(0, 1)
+		Bold(true).
+		Foreground(colorInverse).
+		Background(colorSuccess).
+		Padding(0, 1)
 
 	DisconnectedBadgeStyle = lipgloss.NewStyle().
-				Bold(true).
-				Foreground(colorInverse).
-				Background(colorSecondary).
-				Padding(0, 1)
+		Bold(true).
+		Foreground(colorInverse).
+		Background(colorSecondary).
+		Padding(0, 1)
 
 	LogHeaderStyle = lipgloss.NewStyle().
-			Bold(true).
-			Foreground(colorPrimary).
-			BorderBottom(true).
-			BorderStyle(lipgloss.NormalBorder()).
-			BorderForeground(colorBorder).
-			Padding(0, 1)
+		Bold(true).
+		Foreground(colorPrimary).
+		BorderBottom(true).
+		BorderStyle(set.rule).
+		BorderForeground(colorBorder).
+		Padding(0, 1)
 
 	LogRowStyle = lipgloss.NewStyle().
-			Foreground(colorText).
-			Padding(0, 1)
+		Foreground(colorText).
+		Padding(0, 1)
 
 	DetailBarStyle = lipgloss.NewStyle().
-			Foreground(colorMuted).
-			BorderBottom(true).
-			BorderStyle(lipgloss.NormalBorder()).
-			BorderForeground(colorBorder).
-			Padding(0, 1)
+		Foreground(colorMuted).
+		BorderBottom(true).
+		BorderStyle(set.rule).
+		BorderForeground(colorBorder).
+		Padding(0, 1)
 
 	SelectedLogRowStyle = LogRowStyle.Copy().
-				Bold(true).
-				Foreground(colorInverse).
-				Background(colorPrimary)
+		Bold(true).
+		Foreground(colorInverse).
+		Background(colorPrimary)
 
 	CommandBoxStyle = lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
-			BorderForeground(colorBorder).
-			Foreground(colorText).
-			Padding(0, 1)
+		Border(set.card).
+		BorderForeground(colorBorder).
+		Foreground(colorText).
+		Padding(0, 1)
 
 	CommandPromptStyle = lipgloss.NewStyle().
-				Bold(true).
-				Foreground(colorPrimary)
+		Bold(true).
+		Foreground(colorPrimary)
 
 	FooterStyle = lipgloss.NewStyle().
-			Foreground(colorMuted).
-			Padding(0, 1)
+		Foreground(colorMuted).
+		Padding(0, 1)
 
 	NotificationStyle = lipgloss.NewStyle().
-				Foreground(colorMuted).
-				Align(lipgloss.Left).
-				Padding(0, 1)
+		Foreground(colorMuted).
+		Align(lipgloss.Left).
+		Padding(0, 1)
 
 	HelpStyle = lipgloss.NewStyle().
-			Foreground(colorMuted).
-			Faint(true)
+		Foreground(colorMuted).
+		Faint(true)
 
 	ErrorStyle = lipgloss.NewStyle().
-			Bold(true).
-			Foreground(colorError)
+		Bold(true).
+		Foreground(colorError)
 
 	SuccessStyle = lipgloss.NewStyle().
-			Bold(true).
-			Foreground(colorSuccess)
+		Bold(true).
+		Foreground(colorSuccess)
 
 	WarningStyle = lipgloss.NewStyle().
-			Bold(true).
-			Foreground(colorWarning)
+		Bold(true).
+		Foreground(colorWarning)
 
 	ModalStyle = lipgloss.NewStyle().
-			Border(lipgloss.DoubleBorder()).
-			BorderForeground(colorSecondary).
-			Foreground(colorText).
-			Padding(1, 2)
+		Border(set.emphasis).
+		BorderForeground(colorSecondary).
+		Foreground(colorText).
+		Padding(1, 2)
 
 	SettingsStyle = lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
-			BorderForeground(colorSecondary).
-			Foreground(colorText).
-			Padding(0, 1)
+		Border(set.card).
+		BorderForeground(colorSecondary).
+		Foreground(colorText).
+		Padding(0, 1)
 
 	MutedStyle = lipgloss.NewStyle().Foreground(colorMuted)
 
 	SuggestionStyle = lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
-			BorderForeground(colorPrimary).
-			Foreground(colorText).
-			Padding(0, 1)
-)
+		Border(set.card).
+		BorderForeground(colorPrimary).
+		Foreground(colorText).
+		Padding(0, 1)
+}
 
 // HeaderCard returns the full-width style used for the sticky status card.
 func HeaderCard(width int) lipgloss.Style {
