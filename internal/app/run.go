@@ -14,6 +14,7 @@ import (
 	"netsieve/internal/config"
 	"netsieve/internal/proxy"
 	"netsieve/internal/storage"
+	"netsieve/internal/tray"
 	"netsieve/internal/ui"
 	"netsieve/pkg/version"
 
@@ -47,6 +48,18 @@ func Run(args []string, stdout, stderr io.Writer) (runErr error) {
 	relay := startSignalRelay()
 	defer relay.Stop()
 
+	// Show the startup launcher only when the user didn't explicitly set
+	// --listen or --tray, so flags still override the prompt.
+	if !opts.isSet(flagListen) && !opts.isSet(flagTray) {
+		listenAddr, useTray, ok := runLauncher(stdout)
+		if !ok {
+			return nil
+		}
+		opts.listenAddr = listenAddr
+		opts.tray = useTray
+		opts.explicit[flagListen] = true
+	}
+
 	controller, err := newController(opts)
 	if err != nil {
 		return err
@@ -75,8 +88,13 @@ func Run(args []string, stdout, stderr io.Writer) (runErr error) {
 		}
 	}()
 
+	initialStatus := "Ready. Type / to open the command input."
+	if opts.tray && tray.Supported() {
+		initialStatus = "Ready. Minimize the window to hide to the system tray."
+	}
+
 	program := tea.NewProgram(
-		ui.NewModel(controller, queryLogger, statusLogger),
+		ui.NewModel(controller, queryLogger, statusLogger, initialStatus),
 		tea.WithAltScreen(),
 		tea.WithoutSignalHandler(),
 		tea.WithInput(os.Stdin),
@@ -84,8 +102,20 @@ func Run(args []string, stdout, stderr io.Writer) (runErr error) {
 	)
 	relay.Attach(program)
 
+	if opts.tray && tray.Supported() {
+		tray.Run(
+			func(hide, show func()) {},
+			tray.Actions{
+				Connect:    func() { program.Send(ui.TrayConnectMsg{}) },
+				Disconnect: func() { program.Send(ui.TrayDisconnectMsg{}) },
+				Quit:       func() { program.Send(ui.TrayQuitMsg{}) },
+			},
+		)
+	}
+
 	_, runErr = program.Run()
 	relay.Stop()
+	tray.Quit()
 	return runErr
 }
 

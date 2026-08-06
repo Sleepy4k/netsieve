@@ -24,6 +24,7 @@ const (
 	flagListen          = "listen"
 	flagBootstrap       = "bootstrap-dns"
 	flagVersion         = "version"
+	flagTray            = "tray"
 )
 
 // options holds command-line input. explicit records the flags the operator
@@ -38,6 +39,7 @@ type options struct {
 	listenAddr      string
 	bootstrapDNS    string
 	showVersion     bool
+	tray            bool
 
 	explicit map[string]bool
 }
@@ -66,6 +68,7 @@ func parseOptions(args []string, stderr io.Writer) (options, error) {
 	flags.StringVar(&result.listenAddr, flagListen, result.listenAddr, "comma-separated local DNS listen addresses")
 	flags.StringVar(&result.bootstrapDNS, flagBootstrap, "", "comma-separated plain-UDP resolvers used to reach the DoH endpoint")
 	flags.BoolVar(&result.showVersion, flagVersion, false, "print build version and exit")
+	flags.BoolVar(&result.tray, flagTray, false, "minimize to system tray on startup (Windows only)")
 
 	if err := flags.Parse(args); err != nil {
 		return options{}, err
