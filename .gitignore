@@ -2,4 +2,5 @@
 /main
 /build/
 /.cache/
+netsieve.exe
 .env

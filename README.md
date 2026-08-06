@@ -24,6 +24,10 @@ GOCACHE="$PWD/.cache/go-build" go test ./...
 GOCACHE="$PWD/.cache/go-build" go test -race ./...
 GOCACHE="$PWD/.cache/go-build" go vet ./...
 go build -buildvcs=false -trimpath -o netsieve ./cmd/netsieve
+
+OR
+
+go build -buildvcs=false -trimpath -o netsieve.exe ./cmd/netsieve # Run the .exe as administrator
 ```
 
 ## Layout
@@ -193,6 +197,12 @@ Linux    resolvectl   (systemd-resolved)
 macOS    networksetup
 Windows  netsh        (both the ipv4 and ipv6 families)
 ```
+
+## Filtering mobile devices
+
+See [docs/android-setup.md](./docs/android-setup.md) for a step-by-step guide
+to using NetSieve as a DNS server for an Android phone connected via Windows
+Mobile Hotspot.
 
 ## TUI controls
 
