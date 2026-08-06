@@ -13,6 +13,7 @@ import (
 
 	"netsieve/internal/config"
 	"netsieve/internal/proxy"
+	"netsieve/internal/storage"
 	"netsieve/internal/ui"
 	"netsieve/pkg/version"
 
@@ -51,6 +52,18 @@ func Run(args []string, stdout, stderr io.Writer) (runErr error) {
 		return err
 	}
 
+	queryLogger, err := storage.NewQueryLogger()
+	if err != nil {
+		return fmt.Errorf("open query log: %w", err)
+	}
+	defer queryLogger.Close()
+
+	statusLogger, err := storage.NewStatusLogger()
+	if err != nil {
+		return fmt.Errorf("open status log: %w", err)
+	}
+	defer statusLogger.Close()
+
 	// Keep restoration armed for normal returns, terminal errors, and panics.
 	// The UI also invokes Shutdown for explicit commands; Controller.Shutdown is
 	// idempotent, so this final guard closes every other exit path.
@@ -63,7 +76,7 @@ func Run(args []string, stdout, stderr io.Writer) (runErr error) {
 	}()
 
 	program := tea.NewProgram(
-		ui.NewModel(controller),
+		ui.NewModel(controller, queryLogger, statusLogger),
 		tea.WithAltScreen(),
 		tea.WithoutSignalHandler(),
 		tea.WithInput(os.Stdin),

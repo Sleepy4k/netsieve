@@ -43,8 +43,8 @@ const (
 
 	// MaxBlockSourceBytes and MaxBlockSourceRules bound one blocklist source.
 	// Truncation is always reported rather than applied silently.
-	MaxBlockSourceBytes = 5 << 20
-	MaxBlockSourceRules = 500_000
+	MaxBlockSourceBytes = 50 << 20
+	MaxBlockSourceRules = 5_000_000
 
 	// DefaultCacheEntries bounds the in-memory response cache. Entries are
 	// small and never persisted, so this is a memory ceiling rather than a

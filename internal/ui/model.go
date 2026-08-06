@@ -407,8 +407,10 @@ func (usage *usageSummary) addQuery(event dns.QueryEvent) {
 // Model is the complete terminal state. Query logs intentionally live only in
 // this process and are never persisted.
 type Model struct {
-	controller Controller
-	snapshot   proxy.Snapshot
+	controller  Controller
+	queryLogger *storage.QueryLogger
+	statusLogger *storage.StatusLogger
+	snapshot    proxy.Snapshot
 
 	width         int
 	height        int
@@ -442,11 +444,13 @@ type Model struct {
 }
 
 // NewModel returns a model ready for tea.NewProgram.
-func NewModel(controller Controller) *Model {
+func NewModel(controller Controller, queryLogger *storage.QueryLogger, statusLogger *storage.StatusLogger) *Model {
 	snapshot := controller.Snapshot()
 	now := time.Now()
 	return &Model{
 		controller:        controller,
+		queryLogger:       queryLogger,
+		statusLogger:      statusLogger,
 		snapshot:          snapshot,
 		mode:              modeHome,
 		selected:          -1,

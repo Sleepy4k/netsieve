@@ -152,10 +152,10 @@ func validateBlockSource(source string) error {
 	if err != nil {
 		return err
 	}
-	switch parsed.Scheme {
-	case "", "file":
+	switch {
+	case parsed.Scheme == "" || parsed.Scheme == "file" || len(parsed.Scheme) == 1:
 		return nil
-	case "http", "https":
+	case parsed.Scheme == "http" || parsed.Scheme == "https":
 		if parsed.Host == "" {
 			return errors.New("URL has no host")
 		}

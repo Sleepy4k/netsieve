@@ -45,6 +45,7 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		model.upsertQuery(event)
 		model.snapshot = model.controller.Snapshot()
+		model.queryLogger.LogQuery(event)
 		return model, waitForQuery(model.controller.Events())
 
 	case queryStreamClosedMsg:
@@ -54,6 +55,7 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		model.snapshot = model.controller.Snapshot()
 		model.err = message.err
 		model.status = "The proxy reported a lifecycle failure."
+		model.statusLogger.LogError(message.err)
 		return model, waitForControllerError(model.controller.Errors())
 
 	case controllerErrorStreamClosedMsg:
@@ -112,6 +114,7 @@ func (model *Model) handleOperationDone(message operationDoneMsg) (tea.Model, te
 	if message.err != nil {
 		model.err = message.err
 		model.status = fmt.Sprintf("%s failed. Resolve the error and retry.", title(message.name))
+		model.statusLogger.LogError(message.err)
 		model.quitOnDone = false
 		return model, nil
 	}

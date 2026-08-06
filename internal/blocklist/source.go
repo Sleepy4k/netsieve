@@ -106,7 +106,7 @@ func (loader *Loader) loadSource(ctx context.Context, source string) ([]Rule, Pa
 
 func (loader *Loader) open(ctx context.Context, source string) (io.ReadCloser, error) {
 	parsed, err := url.Parse(source)
-	if err != nil || parsed.Scheme == "" {
+	if err != nil || parsed.Scheme == "" || len(parsed.Scheme) == 1 {
 		return openFile(source)
 	}
 	switch parsed.Scheme {
