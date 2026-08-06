@@ -37,6 +37,26 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return model, model.startShutdown(true, "Terminating safely")
 
+	case TrayConnectMsg:
+		if !model.busy && !model.checking {
+			return model, model.startOperation("connect", model.controller.Connect)
+		}
+		return model, nil
+
+	case TrayDisconnectMsg:
+		if !model.busy && !model.checking {
+			return model, model.startOperation("disconnect", model.controller.Disconnect)
+		}
+		return model, nil
+
+	case TrayQuitMsg:
+		if model.busy || model.checking {
+			model.pendingTerminate = true
+			model.status = "Finishing the current operation before quitting safely..."
+			return model, nil
+		}
+		return model, model.startShutdown(true, "Quitting safely")
+
 	case queryMsg:
 		event := dns.QueryEvent(message)
 		if event.ID <= model.eventBaseline {
