@@ -22,7 +22,7 @@ func TestMakeNIconDimensions(t *testing.T) {
 
 func TestMakeNIconColors(t *testing.T) {
 	bg := pixel{0x1a, 0x1a, 0x2e, 0xff}
-	fg := pixel{0x00, 0xd4, 0xd4, 0xff}
+	fg := pixel{0xff, 0x8c, 0x00, 0xff}
 
 	pixels := makeNIcon(16, 16)
 	for i, p := range pixels {
@@ -33,7 +33,7 @@ func TestMakeNIconColors(t *testing.T) {
 }
 
 func TestMakeNIconHasForegroundPixels(t *testing.T) {
-	fg := pixel{0x00, 0xd4, 0xd4, 0xff}
+	fg := pixel{0xff, 0x8c, 0x00, 0xff}
 	pixels := makeNIcon(16, 16)
 	count := 0
 	for _, p := range pixels {
