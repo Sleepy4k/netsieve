@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -94,7 +95,7 @@ func TestStoreMissingLoadAndRoundTrip(t *testing.T) {
 
 	if info, err := os.Stat(path); err != nil {
 		t.Fatalf("Stat: %v", err)
-	} else if info.Mode().Perm() != 0o600 {
+	} else if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("settings mode = %o, want 600", info.Mode().Perm())
 	}
 }

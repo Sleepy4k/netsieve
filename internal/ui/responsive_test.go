@@ -35,7 +35,7 @@ func TestEveryViewFillsItsTerminalExactly(t *testing.T) {
 
 	for name, prepare := range modes {
 		for _, size := range sizes {
-			model := NewModel(newFakeController())
+			model := NewModel(newFakeController(), nil, nil, "")
 			model.Update(size)
 			seedQueries(model, 40)
 			prepare(model)
@@ -135,7 +135,7 @@ func TestLogRowReportsAnswerSource(t *testing.T) {
 // A blocked query is a completed query, and the report must attribute it to the
 // local filter rather than to the upstream resolver.
 func TestUsageSeparatesLocalAndUpstreamBlocks(t *testing.T) {
-	model := NewModel(newFakeController())
+	model := NewModel(newFakeController(), nil, nil, "")
 	model.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
 
 	upstreamRCode := 3

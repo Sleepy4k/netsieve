@@ -22,6 +22,15 @@ type InterruptMsg struct{}
 // TerminateMsg requests a safe, non-interactive SIGTERM shutdown.
 type TerminateMsg struct{}
 
+// TrayConnectMsg asks the UI to run /connect from the tray.
+type TrayConnectMsg struct{}
+
+// TrayDisconnectMsg asks the UI to run /disconnect from the tray.
+type TrayDisconnectMsg struct{}
+
+// TrayQuitMsg asks the UI to shut down immediately from the tray.
+type TrayQuitMsg struct{}
+
 // Controller is the application surface consumed by the terminal model.
 type Controller interface {
 	Connect(context.Context) error
@@ -407,8 +416,10 @@ func (usage *usageSummary) addQuery(event dns.QueryEvent) {
 // Model is the complete terminal state. Query logs intentionally live only in
 // this process and are never persisted.
 type Model struct {
-	controller Controller
-	snapshot   proxy.Snapshot
+	controller  Controller
+	queryLogger *storage.QueryLogger
+	statusLogger *storage.StatusLogger
+	snapshot    proxy.Snapshot
 
 	width         int
 	height        int
@@ -442,16 +453,18 @@ type Model struct {
 }
 
 // NewModel returns a model ready for tea.NewProgram.
-func NewModel(controller Controller) *Model {
+func NewModel(controller Controller, queryLogger *storage.QueryLogger, statusLogger *storage.StatusLogger, initialStatus string) *Model {
 	snapshot := controller.Snapshot()
 	now := time.Now()
 	return &Model{
 		controller:        controller,
+		queryLogger:       queryLogger,
+		statusLogger:      statusLogger,
 		snapshot:          snapshot,
 		mode:              modeHome,
 		selected:          -1,
 		followTail:        true,
-		status:            "Ready. Type / to open the command input.",
+		status:            initialStatus,
 		latencyGeneration: 1,
 		usage:             newUsageSummary(now),
 	}

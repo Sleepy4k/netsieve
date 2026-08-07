@@ -87,7 +87,7 @@ func (fake *fakeController) Events() <-chan dns.QueryEvent { return fake.events 
 func (fake *fakeController) Errors() <-chan error          { return fake.errors }
 
 func TestCtrlCConfirmsAndCanCancel(t *testing.T) {
-	model := NewModel(newFakeController())
+	model := NewModel(newFakeController(), nil, nil, "")
 	updated, command := model.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
 	model = updated.(*Model)
 	if model.mode != modeConfirmExit || command != nil {
@@ -102,7 +102,7 @@ func TestCtrlCConfirmsAndCanCancel(t *testing.T) {
 
 func TestCtrlCConfirmPerformsSafeShutdownBeforeQuit(t *testing.T) {
 	fake := newFakeController()
-	model := NewModel(fake)
+	model := NewModel(fake, nil, nil, "")
 	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
 	model = updated.(*Model)
 	updated, command := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
@@ -121,7 +121,7 @@ func TestCtrlCConfirmPerformsSafeShutdownBeforeQuit(t *testing.T) {
 func TestCleanupFailureKeepsUIOpen(t *testing.T) {
 	fake := newFakeController()
 	fake.shutdownErr = errors.New("restore failed")
-	model := NewModel(fake)
+	model := NewModel(fake, nil, nil, "")
 	updated, command := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
 	model = updated.(*Model)
 	updated, quit := model.Update(command())
@@ -133,7 +133,7 @@ func TestCleanupFailureKeepsUIOpen(t *testing.T) {
 
 func TestSlashInputTreatsNavigationLettersAsText(t *testing.T) {
 	fake := newFakeController()
-	model := NewModel(fake)
+	model := NewModel(fake, nil, nil, "")
 	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
 	model = updated.(*Model)
 	for _, runeValue := range []rune("connect") {
@@ -154,7 +154,7 @@ func TestSlashInputTreatsNavigationLettersAsText(t *testing.T) {
 
 func TestQIsTextWhileCommandInputFocused(t *testing.T) {
 	fake := newFakeController()
-	model := NewModel(fake)
+	model := NewModel(fake, nil, nil, "")
 	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
 	model = updated.(*Model)
 	updated, command := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'q'}})
@@ -165,7 +165,7 @@ func TestQIsTextWhileCommandInputFocused(t *testing.T) {
 }
 
 func TestCommandAutocompleteCompletesBeforeExecution(t *testing.T) {
-	model := NewModel(newFakeController())
+	model := NewModel(newFakeController(), nil, nil, "")
 	model.mode = modeCommand
 	model.command = newTextBuffer("/di")
 	updated, command := model.Update(tea.KeyMsg{Type: tea.KeyTab})
@@ -177,7 +177,7 @@ func TestCommandAutocompleteCompletesBeforeExecution(t *testing.T) {
 
 func TestSettingsSave(t *testing.T) {
 	fake := newFakeController()
-	model := NewModel(fake)
+	model := NewModel(fake, nil, nil, "")
 	updated, _ := model.executeCommand("/settings")
 	model = updated.(*Model)
 	model.settings.values[0] = newTextBuffer("https://resolver.example/dns-query")
@@ -197,7 +197,7 @@ func TestSettingsSave(t *testing.T) {
 }
 
 func TestViewAndScroll(t *testing.T) {
-	model := NewModel(newFakeController())
+	model := NewModel(newFakeController(), nil, nil, "")
 	model.width, model.height = 120, 30
 	for index := 0; index < 30; index++ {
 		model.upsertQuery(dns.QueryEvent{
@@ -226,7 +226,7 @@ func TestViewAndScroll(t *testing.T) {
 }
 
 func TestResponsiveLogoSwitchesBetweenFullNameAndNS(t *testing.T) {
-	model := NewModel(newFakeController())
+	model := NewModel(newFakeController(), nil, nil, "")
 	model.height = 30
 	model.width = 120
 	wide := model.View()
@@ -242,7 +242,7 @@ func TestResponsiveLogoSwitchesBetweenFullNameAndNS(t *testing.T) {
 }
 
 func TestHeaderInformationStartsBesideLogo(t *testing.T) {
-	model := NewModel(newFakeController())
+	model := NewModel(newFakeController(), nil, nil, "")
 	model.width, model.height = 120, 30
 	line := strings.Split(model.header(model.width), "\n")[1]
 	endpointIndex := strings.Index(line, "Endpoint:")
@@ -255,7 +255,7 @@ func TestHeaderInformationStartsBesideLogo(t *testing.T) {
 }
 
 func TestCommandSuggestionsShowMultipleMatchesAndScroll(t *testing.T) {
-	model := NewModel(newFakeController())
+	model := NewModel(newFakeController(), nil, nil, "")
 	model.width, model.height = 100, 32
 	model.focusCommand(modeHome)
 	total := len(commandOptions)
@@ -287,7 +287,7 @@ func TestCommandSuggestionsShowMultipleMatchesAndScroll(t *testing.T) {
 }
 
 func TestNotificationLivesImmediatelyAboveBottomInput(t *testing.T) {
-	model := NewModel(newFakeController())
+	model := NewModel(newFakeController(), nil, nil, "")
 	model.width, model.height = 90, 26
 	model.status = "Moved notification"
 	lines := strings.Split(model.View(), "\n")
@@ -314,7 +314,7 @@ func TestViewFillsResponsiveWindow(t *testing.T) {
 	for _, size := range []struct{ width, height int }{
 		{20, 20}, {24, 20}, {30, 24}, {40, 24}, {60, 24}, {72, 24}, {90, 24}, {120, 30}, {160, 40},
 	} {
-		model := NewModel(newFakeController())
+		model := NewModel(newFakeController(), nil, nil, "")
 		model.width, model.height = size.width, size.height
 		for index := 0; index < 12; index++ {
 			model.upsertQuery(dns.QueryEvent{
@@ -348,7 +348,7 @@ func TestStatusReportIncludesChartsAndRuntimeDetails(t *testing.T) {
 	fake := newFakeController()
 	fake.snapshot.Stats = dns.Stats{Received: 2, Succeeded: 2}
 	fake.snapshot.QueryTotal = 2
-	model := NewModel(fake)
+	model := NewModel(fake, nil, nil, "")
 	model.width, model.height = 110, 34
 	rcodeBlocked := 3
 	model.upsertQuery(dns.QueryEvent{
@@ -391,7 +391,7 @@ func TestClearResetsEveryPresentationSurfaceAndUsageBaseline(t *testing.T) {
 	fake := newFakeController()
 	fake.snapshot.QueryTotal = 9
 	fake.snapshot.Stats = dns.Stats{Received: 9, Succeeded: 8, Failed: 1}
-	model := NewModel(fake)
+	model := NewModel(fake, nil, nil, "")
 	model.width, model.height = 100, 30
 	model.helpOpen = true
 	model.mode = modeStatus
@@ -414,7 +414,7 @@ func TestClearResetsEveryPresentationSurfaceAndUsageBaseline(t *testing.T) {
 }
 
 func TestUsageSummaryCountsOneQueryAcrossPendingAndCompletion(t *testing.T) {
-	model := NewModel(newFakeController())
+	model := NewModel(newFakeController(), nil, nil, "")
 	pending := dns.QueryEvent{
 		ID: 1, Time: time.Now(), Domain: "example.com", Type: "A", Client: "127.0.0.1:53000",
 		Status: dns.QueryPending, RequestSize: 32,
@@ -432,7 +432,7 @@ func TestUsageSummaryCountsOneQueryAcrossPendingAndCompletion(t *testing.T) {
 }
 
 func TestUsageSummaryRetainsPendingQueryAfterLogEviction(t *testing.T) {
-	model := NewModel(newFakeController())
+	model := NewModel(newFakeController(), nil, nil, "")
 	pending := dns.QueryEvent{
 		ID: 1, Time: time.Now(), Domain: "slow.example", Type: "AAAA", Client: "127.0.0.1:53000",
 		Status: dns.QueryPending, RequestSize: 48,

@@ -50,7 +50,7 @@ func TestUsageKeepsRecentPendingEntries(t *testing.T) {
 // The page-scroll step was a hardcoded height-12, which mismeasured whenever the
 // header stacked on a narrow terminal. It must now follow the rendered chrome.
 func TestLogViewportHeightFollowsRenderedChrome(t *testing.T) {
-	model := NewModel(newFakeController())
+	model := NewModel(newFakeController(), nil, nil, "")
 	sizes := []tea.WindowSizeMsg{
 		{Width: 40, Height: 20},
 		{Width: 80, Height: 24},
@@ -79,7 +79,7 @@ func TestLogViewportHeightFollowsRenderedChrome(t *testing.T) {
 // A terminal too small for any chrome must still render without panicking and
 // without claiming a negative number of visible rows.
 func TestLayoutSurvivesTinyTerminals(t *testing.T) {
-	model := NewModel(newFakeController())
+	model := NewModel(newFakeController(), nil, nil, "")
 	for _, size := range []tea.WindowSizeMsg{
 		{Width: 1, Height: 1},
 		{Width: 20, Height: 3},

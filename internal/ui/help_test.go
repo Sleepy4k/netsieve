@@ -17,7 +17,7 @@ func TestHelpModalNeverClipsACommand(t *testing.T) {
 		{Width: 150, Height: 26},
 		{Width: 120, Height: 50},
 	} {
-		model := NewModel(newFakeController())
+		model := NewModel(newFakeController(), nil, nil, "")
 		model.Update(size)
 		model.helpOpen = true
 		view := model.View()
@@ -35,7 +35,7 @@ func TestHelpModalNeverClipsACommand(t *testing.T) {
 // filtering can and cannot do, since that is the most common misconception
 // about a DNS-based ad blocker.
 func TestHelpModalKeepsItsNoteWhenThereIsRoom(t *testing.T) {
-	model := NewModel(newFakeController())
+	model := NewModel(newFakeController(), nil, nil, "")
 	model.Update(tea.WindowSizeMsg{Width: 140, Height: 50})
 	model.helpOpen = true
 	if view := model.View(); !strings.Contains(view, "browser extension") {

@@ -37,6 +37,26 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return model, model.startShutdown(true, "Terminating safely")
 
+	case TrayConnectMsg:
+		if !model.busy && !model.checking {
+			return model, model.startOperation("connect", model.controller.Connect)
+		}
+		return model, nil
+
+	case TrayDisconnectMsg:
+		if !model.busy && !model.checking {
+			return model, model.startOperation("disconnect", model.controller.Disconnect)
+		}
+		return model, nil
+
+	case TrayQuitMsg:
+		if model.busy || model.checking {
+			model.pendingTerminate = true
+			model.status = "Finishing the current operation before quitting safely..."
+			return model, nil
+		}
+		return model, model.startShutdown(true, "Quitting safely")
+
 	case queryMsg:
 		event := dns.QueryEvent(message)
 		if event.ID <= model.eventBaseline {
@@ -45,6 +65,7 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		model.upsertQuery(event)
 		model.snapshot = model.controller.Snapshot()
+		model.queryLogger.LogQuery(event)
 		return model, waitForQuery(model.controller.Events())
 
 	case queryStreamClosedMsg:
@@ -54,6 +75,7 @@ func (model *Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		model.snapshot = model.controller.Snapshot()
 		model.err = message.err
 		model.status = "The proxy reported a lifecycle failure."
+		model.statusLogger.LogError(message.err)
 		return model, waitForControllerError(model.controller.Errors())
 
 	case controllerErrorStreamClosedMsg:
@@ -112,6 +134,7 @@ func (model *Model) handleOperationDone(message operationDoneMsg) (tea.Model, te
 	if message.err != nil {
 		model.err = message.err
 		model.status = fmt.Sprintf("%s failed. Resolve the error and retry.", title(message.name))
+		model.statusLogger.LogError(message.err)
 		model.quitOnDone = false
 		return model, nil
 	}
